@@ -1,0 +1,29 @@
+{
+  "name": "car-radar-jordan-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "CAR RADAR JORDAN BOT — monitors OpenSooq & Dooz for 25 exact car models and sends new ads to Matrix/Element",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "start": "tsx src/index.ts",
+    "once": "tsx src/index.ts --once",
+    "send-pending": "tsx src/index.ts --send-pending",
+    "status": "tsx src/index.ts --status",
+    "test:matrix": "tsx src/index.ts --test-matrix",
+    "matrix:check": "tsx src/index.ts --matrix-check",
+    "diag": "tsx src/index.ts --diag",
+    "test": "tsx --test tests/unit.test.ts tests/live.test.ts",
+    "test:unit": "tsx --test tests/unit.test.ts",
+    "test:live": "tsx --test tests/live.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.8.3"
+  }
+}

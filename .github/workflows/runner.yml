@@ -1,0 +1,389 @@
+name: CAR RADAR JORDAN Runner
+
+# Public repo: CODE ONLY.
+# Private DB (data/radar.sqlite) stays in tohacars2005-hash/car-radar-jordan-bot and is
+# cloned outside GITHUB_WORKSPACE into the ephemeral container via a scoped deploy key.
+# Trigger: workflow_dispatch only (external scheduler e.g. cron-job.org -> REST API).
+# Secrets: DB_REPO_SSH_KEY (private half of deploy key on private repo ONLY), MATRIX_BOT_TOKEN.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "test = isolated temp DB, no Matrix send, no git push | live = 3-phase run on data_branch"
+        required: true
+        type: choice
+        options:
+          - test
+          - live
+        default: test
+      data_branch:
+        description: "Branch inside the PRIVATE DB repo holding data/radar.sqlite"
+        required: true
+        type: string
+        default: "main"
+      send_matrix:
+        description: "Send saved pending ads to Matrix in live mode (test mode never sends)"
+        required: true
+        type: choice
+        options:
+          - "true"
+          - "false"
+        default: "true"
+
+permissions:
+  contents: read
+
+# Prevents overlapping runs: max 1 running + at most 1 queued pending run (GitHub coalesces
+# pending runs in the same group), so 1-minute external dispatches can never pile up or collide.
+concurrency:
+  group: car-radar-runner
+  cancel-in-progress: false
+
+env:
+  PRIVATE_DB_REPO_SSH: git@github.com:tohacars2005-hash/car-radar-jordan-bot.git
+  MATRIX_ROOM_ID: "!nja5b3x_ppQLWC9wYCi7lgvUFx6_EB80WsuvDnNr6Tc"
+  MATRIX_RECIPIENT: "@naser.toha:matrix.org"
+  MATRIX_SEND_INTERVAL_MS: "4000"
+  OPENSOOQ_MAX_PAGES: "2"
+  DOOZ_MAX_PAGES: "2"
+  SEND_BASELINE: "false"
+
+jobs:
+  runner:
+    runs-on: ubuntu-slim
+    timeout-minutes: 14
+    steps:
+      - name: Job start timestamp
+        run: echo "JOB_START_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
+
+      - name: Checkout public code (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Node.js 24 with npm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: package-lock.json
+
+      - name: Verify Node 24 and install dependencies
+        run: |
+          set -euo pipefail
+          node -v
+          node -e 'if (Number(process.versions.node.split(".")[0]) !== 24) process.exit(1)'
+          t0=$(date +%s%3N)
+          npm ci --prefer-offline --no-audit --no-fund
+          t1=$(date +%s%3N)
+          echo "NPM_CI_MS=$((t1 - t0))" >> "$GITHUB_ENV"
+          echo "npm ci took $((t1 - t0)) ms"
+
+      - name: Unit tests (synthetic fixtures only; test mode only)
+        if: inputs.mode == 'test'
+        run: npm run test:unit
+
+      - name: Fetch private DB repo via scoped deploy key (outside public workspace)
+        env:
+          DB_REPO_SSH_KEY: ${{ secrets.DB_REPO_SSH_KEY }}
+          DATA_BRANCH: ${{ inputs.data_branch }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$DATA_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,79}$ ]]; then
+            echo "::error::Invalid data_branch value."
+            exit 1
+          fi
+          if [ -z "$DB_REPO_SSH_KEY" ]; then
+            echo "::error::DB_REPO_SSH_KEY secret is not set."
+            exit 1
+          fi
+          KEY_DIR="$RUNNER_TEMP/radar-ssh"
+          mkdir -p "$KEY_DIR"
+          KEY_PATH="$KEY_DIR/id_ed25519"
+          printf '%s\n' "${DB_REPO_SSH_KEY%$'\n'}" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          ssh-keyscan -t ed25519 github.com > "$KEY_DIR/known_hosts" 2>/dev/null || true
+          if [ ! -s "$KEY_DIR/known_hosts" ]; then
+            echo "::error::Could not retrieve github.com SSH host key."
+            rm -f "$KEY_PATH"
+            exit 1
+          fi
+          SSH_CMD="ssh -i $KEY_PATH -o IdentitiesOnly=yes -o UserKnownHostsFile=$KEY_DIR/known_hosts -o StrictHostKeyChecking=yes"
+          DB_DIR="$RUNNER_TEMP/private-db-repo"
+          rm -rf "$DB_DIR"
+          t0=$(date +%s%3N)
+          GIT_SSH_COMMAND="$SSH_CMD" git clone --quiet --depth 1 --single-branch --branch "$DATA_BRANCH" "$PRIVATE_DB_REPO_SSH" "$DB_DIR"
+          t1=$(date +%s%3N)
+          cd "$DB_DIR"
+          git config core.sshCommand "$SSH_CMD"
+          git config user.name "CAR RADAR JORDAN BOT"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ ! -f data/radar.sqlite ]; then
+            echo "::error::data/radar.sqlite missing on branch $DATA_BRANCH; refusing to create an empty database."
+            exit 1
+          fi
+          node -e '
+            const fs = require("node:fs");
+            const { DatabaseSync } = require("node:sqlite");
+            const db = new DatabaseSync("data/radar.sqlite", { readOnly: true });
+            const ok = Object.values(db.prepare("PRAGMA quick_check").get())[0] === "ok";
+            const total = db.prepare("SELECT COUNT(*) AS c FROM listings").get().c;
+            const sent = db.prepare("SELECT COUNT(*) AS c FROM listings WHERE sent_at IS NOT NULL").get().c;
+            const pending = db.prepare("SELECT COUNT(*) AS c FROM listings WHERE sent_at IS NULL AND should_notify = 1").get().c;
+            db.close();
+            if (!ok || total < 1) { console.error("Invalid SQLite pre-check:", ok, total); process.exit(1); }
+            console.log(JSON.stringify({ preQuickCheck: ok, preTotal: total, preSent: sent, prePending: pending }));
+            fs.appendFileSync(process.env.GITHUB_ENV, `PRE_TOTAL=${total}\nPRE_SENT=${sent}\nPRE_PENDING=${pending}\n`);
+          '
+          {
+            echo "DB_DIR=$DB_DIR"
+            echo "KEY_PATH=$KEY_PATH"
+            echo "CLONE_MS=$((t1 - t0))"
+            echo "PRE_HEAD=$(git rev-parse HEAD)"
+            echo "PRE_SHA256=$(sha256sum data/radar.sqlite | cut -d' ' -f1)"
+          } >> "$GITHUB_ENV"
+          echo "Private DB cloned in $((t1 - t0)) ms (SHA256 recorded, branch: $DATA_BRANCH)."
+
+      - name: Execution gate (cutover & overlap protection)
+        id: gate
+        env:
+          MODE: ${{ inputs.mode }}
+          DATA_BRANCH: ${{ inputs.data_branch }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "test" ]; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            echo "Test mode: isolated temp DB copy, zero Matrix sends, zero git pushes."
+            exit 0
+          fi
+          if [ -f "$DB_DIR/data/EXTERNAL_RUNNER_ACTIVE" ]; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            echo "Cutover flag present on '$DATA_BRANCH': live 3-phase run allowed."
+          else
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "Cutover flag data/EXTERNAL_RUNNER_ACTIVE absent on '$DATA_BRANCH': exiting safely with NO scan, NO send, NO push. Private schedule remains sole writer."
+          fi
+
+      - name: Phase 1 — Scan OpenSooq + Dooz and save to SQLite (NO Matrix token)
+        if: steps.gate.outputs.proceed == 'true'
+        env:
+          MATRIX_BOT_TOKEN: ""
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "test" ]; then
+            mkdir -p "$RUNNER_TEMP/testdb"
+            cp "$DB_DIR/data/radar.sqlite" "$RUNNER_TEMP/testdb/radar.sqlite"
+            ACTIVE_DB="$RUNNER_TEMP/testdb/radar.sqlite"
+          else
+            ACTIVE_DB="$DB_DIR/data/radar.sqlite"
+          fi
+          echo "ACTIVE_DB=$ACTIVE_DB" >> "$GITHUB_ENV"
+          t0=$(date +%s%3N)
+          set +e
+          DB_PATH="$ACTIVE_DB" npm run once -- --no-send
+          rc=$?
+          set -e
+          t1=$(date +%s%3N)
+          echo "SCAN_MS=$((t1 - t0))" >> "$GITHUB_ENV"
+          echo "SCAN_DURATION_MS=$((t1 - t0)) (rc=$rc)"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+
+      - name: Verify SQLite integrity after scan (quick_check, non-decreasing counts)
+        if: steps.gate.outputs.proceed == 'true'
+        run: |
+          set -euo pipefail
+          node -e '
+            const { DatabaseSync } = require("node:sqlite");
+            const db = new DatabaseSync(process.env.ACTIVE_DB, { readOnly: true });
+            const ok = Object.values(db.prepare("PRAGMA quick_check").get())[0] === "ok";
+            const total = db.prepare("SELECT COUNT(*) AS c FROM listings").get().c;
+            const uniq = db.prepare("SELECT COUNT(DISTINCT dedup_key) AS c FROM listings").get().c;
+            const sent = db.prepare("SELECT COUNT(*) AS c FROM listings WHERE sent_at IS NOT NULL").get().c;
+            const pending = db.prepare("SELECT COUNT(*) AS c FROM listings WHERE sent_at IS NULL AND should_notify = 1").get().c;
+            db.close();
+            const preTotal = Number(process.env.PRE_TOTAL), preSent = Number(process.env.PRE_SENT);
+            console.log(JSON.stringify({ postQuickCheck: ok, total, uniq, sent, pending, preTotal, preSent }));
+            if (!ok || uniq !== total || total < preTotal || sent < preSent) {
+              console.error("SQLite integrity invariant failed — refusing to push or send.");
+              process.exit(1);
+            }
+          '
+
+      - name: Phase 1 — Persist scanned ads to PRIVATE DB repo before sending
+        if: inputs.mode == 'live' && steps.gate.outputs.proceed == 'true'
+        env:
+          DATA_BRANCH: ${{ inputs.data_branch }}
+        run: |
+          set -euo pipefail
+          cd "$DB_DIR"
+          if [ "$(git remote get-url origin)" != "$PRIVATE_DB_REPO_SSH" ]; then
+            echo "::error::Unexpected origin remote; refusing to push."
+            exit 1
+          fi
+          git add -- data/radar.sqlite
+          names=$(git diff --cached --name-only)
+          if [ -n "$names" ] && [ "$names" != "data/radar.sqlite" ]; then
+            echo "::error::Refusing to commit anything other than data/radar.sqlite: $names"
+            exit 1
+          fi
+          if git diff --cached --quiet; then
+            echo "SQLite unchanged after scan — no commit needed."
+            echo "PUSH1_MS=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          t0=$(date +%s%3N)
+          git commit -m "chore(radar): runner scan state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          for attempt in 1 2 3; do
+            git fetch origin "$DATA_BRANCH"
+            if ! git rebase "origin/$DATA_BRANCH"; then
+              echo "::error::SQLite rebase conflict — aborting cleanly (no force-push, no notifications sent)."
+              git rebase --abort
+              exit 1
+            fi
+            if git push origin "HEAD:$DATA_BRANCH"; then
+              t1=$(date +%s%3N)
+              echo "PUSH1_MS=$((t1 - t0))" >> "$GITHUB_ENV"
+              echo "Phase 1 SQLite persisted to private repo branch $DATA_BRANCH in $((t1 - t0)) ms — sending allowed."
+              exit 0
+            fi
+            echo "::warning::Push attempt $attempt failed — retrying..."
+            sleep 2
+          done
+          echo "::error::Git push failed after 3 attempts; NO notifications were sent."
+          exit 1
+
+      - name: Phase 2 — Send saved pending ads to Matrix (live with token)
+        if: inputs.mode == 'live' && steps.gate.outputs.proceed == 'true' && inputs.send_matrix == 'true'
+        env:
+          MATRIX_BOT_TOKEN: ${{ secrets.MATRIX_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          t0=$(date +%s%3N)
+          set +e
+          DB_PATH="$ACTIVE_DB" npm run send-pending 2>&1 | tee "$RUNNER_TEMP/send-live.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          t1=$(date +%s%3N)
+          echo "SEND_MS=$((t1 - t0))" >> "$GITHUB_ENV"
+          echo "SEND_DURATION_MS=$((t1 - t0)) (rc=$rc)"
+
+      - name: Verify pending retry path WITHOUT sending real Matrix messages (test / no-send)
+        if: steps.gate.outputs.proceed == 'true' && (inputs.mode == 'test' || inputs.send_matrix != 'true')
+        env:
+          MATRIX_BOT_TOKEN: ""
+        run: |
+          set -euo pipefail
+          before=$(DB_PATH="$ACTIVE_DB" node -e 'const{DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.env.DB_PATH,{readOnly:true});console.log(d.prepare("SELECT COUNT(*) c FROM listings WHERE sent_at IS NOT NULL").get().c);d.close();')
+          t0=$(date +%s%3N)
+          DB_PATH="$ACTIVE_DB" npm run send-pending 2>&1 | tee "$RUNNER_TEMP/send-none.log"
+          t1=$(date +%s%3N)
+          after=$(DB_PATH="$ACTIVE_DB" node -e 'const{DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.env.DB_PATH,{readOnly:true});console.log(d.prepare("SELECT COUNT(*) c FROM listings WHERE sent_at IS NOT NULL").get().c);d.close();')
+          grep -q '"attempted": 0' "$RUNNER_TEMP/send-none.log"
+          grep -q '"sent": 0' "$RUNNER_TEMP/send-none.log"
+          if [ "$before" != "$after" ]; then
+            echo "::error::Sent count changed during no-send test ($before -> $after)."
+            exit 1
+          fi
+          echo "SEND_NONE_MS=$((t1 - t0))" >> "$GITHUB_ENV"
+          echo "Confirmed zero real Matrix messages sent; sent count unchanged ($before); all pending retained for retry."
+
+      - name: Phase 3 — Persist sent status (and private recovery snapshot on push failure)
+        if: always() && inputs.mode == 'live' && steps.gate.outputs.proceed == 'true'
+        env:
+          DATA_BRANCH: ${{ inputs.data_branch }}
+        run: |
+          set -euo pipefail
+          cd "$DB_DIR"
+          if [ ! -f data/radar.sqlite ]; then
+            echo "No local DB to persist."
+            exit 0
+          fi
+          cp data/radar.sqlite "$RUNNER_TEMP/post-run-radar.sqlite"
+          if [ "$(git remote get-url origin)" != "$PRIVATE_DB_REPO_SSH" ]; then
+            echo "::error::Unexpected origin remote; refusing to push."
+            exit 1
+          fi
+          git add -- data/radar.sqlite
+          names=$(git diff --cached --name-only)
+          if [ -n "$names" ] && [ "$names" != "data/radar.sqlite" ]; then
+            echo "::error::Refusing to commit anything other than data/radar.sqlite: $names"
+            exit 1
+          fi
+          if git diff --cached --quiet; then
+            echo "SQLite sent status unchanged — no commit needed."
+            echo "PUSH3_MS=0" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          t0=$(date +%s%3N)
+          git commit -m "chore(radar): runner sent status $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          for attempt in 1 2 3; do
+            git fetch origin "$DATA_BRANCH"
+            if ! git rebase "origin/$DATA_BRANCH"; then
+              echo "::warning::SQLite rebase conflict on sent status — aborting and saving snapshot to PRIVATE recovery branch (no force-push)."
+              git rebase --abort
+              break
+            fi
+            if git push origin "HEAD:$DATA_BRANCH"; then
+              t1=$(date +%s%3N)
+              echo "PUSH3_MS=$((t1 - t0))" >> "$GITHUB_ENV"
+              echo "Phase 3 sent status persisted to private repo branch $DATA_BRANCH in $((t1 - t0)) ms."
+              exit 0
+            fi
+            echo "::warning::Sent status push attempt $attempt failed — retrying..."
+            sleep 2
+          done
+          # Recovery snapshot kept STRICTLY inside the PRIVATE repo (never a public artifact).
+          RECOVERY_BRANCH="recovery/runner-snapshot"
+          git fetch origin "$RECOVERY_BRANCH" 2>/dev/null || true
+          if git show-ref --verify --quiet "refs/remotes/origin/$RECOVERY_BRANCH"; then
+            git checkout -B "local-$RECOVERY_BRANCH" "origin/$RECOVERY_BRANCH"
+          else
+            git checkout -B "local-$RECOVERY_BRANCH"
+          fi
+          mkdir -p data
+          cp "$RUNNER_TEMP/post-run-radar.sqlite" data/radar.sqlite
+          git add -- data/radar.sqlite
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(radar): recovery snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            git push origin "HEAD:$RECOVERY_BRANCH"
+          fi
+          echo "::error::Phase 3 push to $DATA_BRANCH failed; post-run SQLite saved privately on branch $RECOVERY_BRANCH to prevent re-sends."
+          exit 1
+
+      - name: Metrics summary and cleanup (no secrets, no ad data)
+        if: always()
+        env:
+          MODE: ${{ inputs.mode }}
+          DATA_BRANCH: ${{ inputs.data_branch }}
+          PROCEED: ${{ steps.gate.outputs.proceed }}
+        run: |
+          set -u
+          now=$(date +%s%3N)
+          job_ms=$(( now - ${JOB_START_MS:-$now} ))
+          npm_ci_ms=${NPM_CI_MS:-0}
+          clone_ms=${CLONE_MS:-0}
+          scan_ms=${SCAN_MS:-0}
+          send_ms=${SEND_MS:-${SEND_NONE_MS:-0}}
+          push1_ms=${PUSH1_MS:-0}
+          push3_ms=${PUSH3_MS:-0}
+          # Steady-state estimate at 4s pacing: typical 0..2 new ads per cycle + ~0.4s HTTP each.
+          typical_est_ms=$(( scan_ms + push1_ms + push3_ms + 3000 ))
+          backlog80_est_ms=$(( scan_ms + 80 * 4300 + push1_ms + push3_ms ))
+          {
+            echo "=== RUNNER METRICS (ms) ==="
+            echo "METRIC mode=$MODE branch=$DATA_BRANCH proceed=${PROCEED:-false}"
+            echo "METRIC npm_ci_ms=$npm_ci_ms"
+            echo "METRIC clone_ms=$clone_ms"
+            echo "METRIC scan_ms=$scan_ms"
+            echo "METRIC send_step_ms=$send_ms"
+            echo "METRIC push1_ms=$push1_ms push3_ms=$push3_ms"
+            echo "METRIC job_elapsed_so_far_ms=$job_ms"
+            echo "METRIC est_work_ms_steady_state_no_backlog=$typical_est_ms"
+            echo "METRIC est_work_ms_if_80_pending_sends=$backlog80_est_ms"
+            echo "=========================="
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -n "${KEY_PATH:-}" ] && [ -f "$KEY_PATH" ]; then rm -f "$KEY_PATH"; fi
+          if [ -d "$RUNNER_TEMP/testdb" ]; then rm -rf "$RUNNER_TEMP/testdb"; fi
