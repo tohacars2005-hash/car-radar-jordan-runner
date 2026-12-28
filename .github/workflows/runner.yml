@@ -178,6 +178,11 @@ jobs:
           DATA_BRANCH: ${{ inputs.data_branch }}
         run: |
           set -euo pipefail
+          if [ "$MODE" = "verify" ]; then
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "Verify mode complete: Matrix secret valid, private DB never cloned, zero messages sent."
+            exit 0
+          fi
           if [ "$MODE" = "test" ]; then
             echo "proceed=true" >> "$GITHUB_OUTPUT"
             echo "Test mode: isolated temp DB copy, zero Matrix sends, zero git pushes."
