@@ -86,7 +86,7 @@ jobs:
         if: inputs.mode == 'test'
         run: npm run test:unit
 
-      - name: Matrix secret health check (verify mode only: whoami + room membership, ZERO messages)
+      - name: "Matrix secret health check (verify mode: whoami + room membership only, ZERO messages)"
         if: inputs.mode == 'verify'
         env:
           MATRIX_BOT_TOKEN: ${{ secrets.MATRIX_BOT_TOKEN }}
