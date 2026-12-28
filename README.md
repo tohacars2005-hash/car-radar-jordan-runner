@@ -23,7 +23,7 @@ This public repository contains **source code and the GitHub Actions workflow on
 
 | Input | Values | Default | Meaning |
 |---|---|---|---|
-| `mode` | `test`, `live` | `test` | `test` runs on a temp copy of SQLite only, never pushes, never sends Matrix messages. `live` runs the 3-phase flow on `data_branch`. |
+| `mode` | `test`, `live`, `verify` | `test` | `verify` checks `MATRIX_BOT_TOKEN` via `whoami` + room membership only (never clones DB, never sends messages). `test` runs on a temp copy of SQLite only, never pushes, never sends Matrix messages. `live` runs the 3-phase flow on `data_branch`. |
 | `data_branch` | branch name | `main` | Branch inside the private DB repo that holds `data/radar.sqlite`. |
 | `send_matrix` | `true`, `false` | `true` | In `live` mode, whether Phase 2 sends saved pending ads to Matrix. In `test` mode sends are always disabled. |
 
