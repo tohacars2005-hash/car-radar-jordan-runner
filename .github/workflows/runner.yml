@@ -45,8 +45,8 @@ env:
   MATRIX_ROOM_ID: "!nja5b3x_ppQLWC9wYCi7lgvUFx6_EB80WsuvDnNr6Tc"
   MATRIX_RECIPIENT: "@naser.toha:matrix.org"
   MATRIX_SEND_INTERVAL_MS: "4000"
-  OPENSOOQ_MAX_PAGES: "2"
-  DOOZ_MAX_PAGES: "2"
+  OPENSOOQ_MAX_PAGES: "5"
+  DOOZ_MAX_PAGES: "4"
   SEND_BASELINE: "false"
 
 jobs:
