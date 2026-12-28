@@ -205,6 +205,17 @@ export const TARGET_MODELS: readonly TargetModel[] = [
     requirePatterns: [/(?:hybrid|هايبرد|هايدرد|هجين|phev|بلج)/i]
   },
   {
+    key: 'jetour-t2',
+    name: 'Jetour T2',
+    brand: 'Jetour',
+    openSooqQuery: 'Jetour T2',
+    openSooqQueries: ['Jetour T2', 'جيتور T2', 'Jetour تي 2'],
+    dooz: { makeId: '144', modelIds: ['3570'] },
+    brandPattern: BRAND_JETOUR,
+    modelPatterns: [word('t2|تي\\s*2')],
+    rejectPatterns: [/(?:hybrid|هايبرد|هايدرد|هجين|phev|بلج)/i]
+  },
+  {
     key: 'bmw-i3',
     name: 'BMW i3',
     brand: 'BMW',

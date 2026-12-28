@@ -1,5 +1,6 @@
-import { fetchWithTimeout, readJson } from './http.js';
+﻿import { fetchWithTimeout, readJson } from './http.js';
 import type { AppConfig } from './config.js';
+import type { RadarDatabase } from './db.js';
 
 interface MatrixError {
   errcode?: string;
@@ -43,6 +44,45 @@ async function paceSends(): Promise<void> {
   const wait = lastSendAt + interval - Date.now();
   if (wait > 0) await sleep(wait);
   lastSendAt = Date.now();
+}
+
+export function getMatrixRefreshConfig(db?: RadarDatabase): { refreshToken?: string; clientId?: string; tokenEndpoint?: string } {
+  const refreshToken = db?.getState('matrix_refresh_token') || process.env.MATRIX_REFRESH_TOKEN || undefined;
+  const clientId = db?.getState('matrix_oidc_client_id') || process.env.MATRIX_OIDC_CLIENT_ID || undefined;
+  const tokenEndpoint = db?.getState('matrix_token_endpoint') || process.env.MATRIX_TOKEN_ENDPOINT || 'https://account.matrix.org/oauth2/token';
+  return { refreshToken: refreshToken || undefined, clientId: clientId || undefined, tokenEndpoint };
+}
+
+export async function refreshMatrixAccessToken(config: AppConfig, db?: RadarDatabase): Promise<{ accessToken?: string; error?: string }> {
+  const { refreshToken, clientId, tokenEndpoint } = getMatrixRefreshConfig(db);
+  if (!refreshToken || !clientId || !tokenEndpoint) return { error: 'لا يوجد refresh token صالح مضبوط' };
+  try {
+    const body = new URLSearchParams({ grant_type: 'refresh_token', client_id: clientId, refresh_token: refreshToken });
+    const res = await fetchWithTimeout(tokenEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: body.toString(),
+      timeoutMs: 15000,
+      retries: 1,
+      noRetryStatuses: [400, 401, 403, 429]
+    });
+    const data = await readJson<any>(res, 15000).catch(() => ({}));
+    if (!res.ok || !data?.access_token) {
+      return { error: `فشل تحديث توكن Matrix (HTTP ${res.status})` };
+    }
+    const nextToken = String(data.access_token);
+    const nextRefresh = data.refresh_token ? String(data.refresh_token) : refreshToken;
+    if (db) {
+      db.setState('matrix_access_token', nextToken);
+      db.setState('matrix_refresh_token', nextRefresh);
+      db.setState('matrix_oidc_client_id', clientId);
+      db.setState('matrix_token_endpoint', tokenEndpoint);
+      if (data.expires_in) db.setState('matrix_access_expires_at', String(Date.now() + Number(data.expires_in) * 1000));
+    }
+    return { accessToken: nextToken };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 async function matrixRequest<T>(
@@ -112,7 +152,6 @@ export async function inspectRoom(config: AppConfig): Promise<{
     `/_matrix/client/v3/rooms/${encodeURIComponent(config.roomId)}/joined_members`
   );
   if (res.error) return { joined: false, error: res.error, errcode: res.errcode };
-  // Matrix Client-Server API returns `{"joined": {...}}`; accept `joined_members` as a legacy fallback.
   const members = Object.keys(res.data?.joined ?? res.data?.joined_members ?? {});
   return {
     joined: true,
@@ -150,7 +189,7 @@ export async function joinRoom(config: AppConfig): Promise<{ joined: boolean; ro
 export async function sendTextMessage(
   config: AppConfig,
   body: string
-): Promise<{ ok: boolean; eventId?: string; error?: string }> {
+): Promise<{ ok: boolean; eventId?: string; error?: string; errcode?: string }> {
   if (!isValidRoomId(config.roomId) && !isValidRoomAlias(config.roomId)) {
     return { ok: false, error: 'معرّف الغرفة غير صالح — تحقق من MATRIX_ROOM_ID' };
   }
@@ -163,12 +202,12 @@ export async function sendTextMessage(
       body: { msgtype: 'm.text', body }
     });
     if (res.status === 429 || res.errcode === 'M_LIMIT_EXCEEDED') {
-      if (attempt === 3) return { ok: false, error: res.error };
+      if (attempt === 3) return { ok: false, error: res.error, errcode: res.errcode };
       const wait = Math.min(30000, Math.max(1000, Number(res.retryAfterMs) || 5000));
       await sleep(wait);
       continue;
     }
-    if (res.error) return { ok: false, error: res.error };
+    if (res.error) return { ok: false, error: res.error, errcode: res.errcode };
     return { ok: true, eventId: res.data?.event_id };
   }
   return { ok: false, error: 'Matrix حدّ المعدل: تعذّر الإرسال بعد إعادة المحاولة' };

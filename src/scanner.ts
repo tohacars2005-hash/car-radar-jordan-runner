@@ -1,7 +1,7 @@
 ﻿import { TARGET_MODELS, type AppConfig } from './config.js';
 import { RadarDatabase, type ListingRow } from './db.js';
 import { classifyListing, formatMatrixMessage, toMatchedListing } from './matching.js';
-import { buildTestMessage, inspectRoom, isValidRoomId, isValidRoomAlias, joinRoom, sendTextMessage, whoami } from './matrix.js';
+import { buildTestMessage, inspectRoom, isValidRoomId, isValidRoomAlias, joinRoom, refreshMatrixAccessToken, sendTextMessage, whoami } from './matrix.js';
 import { fetchDoozCreatedOnMs, fetchDoozModel } from './sources/dooz.js';
 import { fetchOpenSooqModel } from './sources/opensooq.js';
 import { buildOpenSooqAnchors, isFreshOpenSooqListing } from './freshness.js';
@@ -122,18 +122,26 @@ export async function sendPendingListings(
     return { attempted: 0, sent: 0, failures: ['MATRIX_BOT_TOKEN غير مضبوط'], remaining: db.getUnsent().length, sentMessages };
   }
 
+  const cfg: AppConfig = { ...config };
   const pending = uniqueByDedupKey(db.getUnsent().map(pendingRowToListing)).slice(0, limit);
   let sent = 0;
   for (const listing of pending) {
     try {
-      const response = await sendTextMessage(config, formatMatrixMessage(listing));
+      let response = await sendTextMessage(cfg, formatMatrixMessage(listing));
+      if (!response.ok && (response.errcode === 'M_UNKNOWN_TOKEN' || response.errcode === 'M_MISSING_TOKEN')) {
+        const refreshed = await refreshMatrixAccessToken(cfg, db);
+        if (refreshed.accessToken) {
+          cfg.botToken = refreshed.accessToken;
+          response = await sendTextMessage(cfg, formatMatrixMessage(listing));
+        }
+      }
       if (response.ok && response.eventId) {
         db.markSent(listing.dedupKey, response.eventId);
         sent++;
         sentMessages.push({ canonicalName: listing.canonicalName, source: listing.source, url: listing.url });
       } else {
         failures.push(`Matrix/${listing.dedupKey}: ${response.error ?? 'فشل الإرسال'}`);
-        if (response.error?.includes('M_UNKNOWN_TOKEN') || response.error?.includes('M_MISSING_TOKEN')) break;
+        if (response.errcode === 'M_UNKNOWN_TOKEN' || response.errcode === 'M_MISSING_TOKEN' || response.error?.includes('M_UNKNOWN_TOKEN') || response.error?.includes('M_MISSING_TOKEN')) break;
       }
     } catch (error) {
       failures.push(`Matrix/${listing.dedupKey}: ${error instanceof Error ? error.message : String(error)}`);

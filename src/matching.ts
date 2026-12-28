@@ -1,8 +1,8 @@
-import { TARGET_MODELS } from './config.js';
+﻿import { TARGET_MODELS } from './config.js';
 import { normalizeDigits } from './http.js';
 import type { MatchedListing, RawListing, TargetModel } from './types.js';
 
-export const MIN_YEAR = 1980;
+export const MIN_YEAR = 2015;
 export const MAX_YEAR = 2027;
 export const MIN_PRICE = 0;
 export const MAX_PRICE = 100_000;
@@ -92,9 +92,9 @@ export function matchesModel(listing: RawListing, model: TargetModel): boolean {
 
 /** Validates Jordan-only range constraints. */
 export function isWithinSearchCriteria(listing: RawListing): boolean {
+  const yearOk = listing.year === 0 || (listing.year >= MIN_YEAR && listing.year <= MAX_YEAR);
   return (
-    listing.year >= MIN_YEAR &&
-    listing.year <= MAX_YEAR &&
+    yearOk &&
     listing.priceJod !== null &&
     listing.priceJod >= MIN_PRICE &&
     listing.priceJod <= MAX_PRICE

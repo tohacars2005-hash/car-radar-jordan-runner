@@ -26,10 +26,10 @@ function ad(overrides: Partial<RawListing> = {}): RawListing {
   };
 }
 
-test('all 25 requested models are configured exactly once', () => {
-  assert.equal(TARGET_MODELS.length, 25);
-  assert.equal(new Set(TARGET_MODELS.map(m => m.name)).size, 25);
-  assert.equal(new Set(TARGET_MODELS.map(m => m.key)).size, 25);
+test('all 26 requested models are configured exactly once', () => {
+  assert.equal(TARGET_MODELS.length, 26);
+  assert.equal(new Set(TARGET_MODELS.map(m => m.name)).size, 26);
+  assert.equal(new Set(TARGET_MODELS.map(m => m.key)).size, 26);
 });
 
 test('exact model classification accepts exact matches', () => {
@@ -49,6 +49,7 @@ test('exact model classification accepts exact matches', () => {
     ['مرسيدس C180 موديل 2012', 'Mercedes-Benz C-Class'],
     ['Mercedes E200 2021', 'Mercedes-Benz E-Class'],
     ['Jetour T2 plug in hybrid 2025', 'Jetour T2 Hybrid'],
+    ['Jetour T2 2025', 'Jetour T2'],
     ['BMW i3 eDrive35L 2023', 'BMW i3'],
     ['BMW i4 eDrive35 2024', 'BMW i4'],
     ['BMW 530e 2022', 'BMW 530e'],
@@ -78,7 +79,7 @@ test('strict rejection of similar but unrequested models', () => {
     ['BYD Qin L DM-i 2025', null],
     ['BYD Dolphin Surf 2026', null],
     ['Toyota Grand Highlander 2024', null],
-    ['Jetour T2 2025 بنزين', null],
+    ['Jetour T2 2025 ?????', 'Jetour T2'],
     ['Mercedes GLC 300 2022', null],
     ['Mercedes C43 AMG 2023', null],
     ['BMW 530i 2022', null],
@@ -114,7 +115,7 @@ test('enforces Jordan year and JOD price bounds', () => {
   assert.equal(classifyListing(ad({ year: 2028 })), null);
   assert.equal(classifyListing(ad({ priceJod: 100001 })), null);
   assert.equal(classifyListing(ad({ priceJod: null })), null);
-  assert.ok(classifyListing(ad({ year: 1980, priceJod: 0 })));
+  assert.ok(classifyListing(ad({ year: 2015, priceJod: 0 })));
   assert.ok(classifyListing(ad({ year: 2027, priceJod: 100000 })));
 });
 
@@ -346,9 +347,6 @@ test('sendTextMessage honors M_LIMIT_EXCEEDED retry_after_ms with the same trans
     else process.env.MATRIX_SEND_INTERVAL_MS = prevInterval;
   }
 });
-
-import { parseDoozCreatedOnMs } from '../src/sources/dooz.js';
-import { isFreshOpenSooqListing } from '../src/freshness.js';
 
 test('isKnown does not treat different URL/externalId as duplicate just because fingerprint matches', () => {
   const db = new RadarDatabase(':memory:');

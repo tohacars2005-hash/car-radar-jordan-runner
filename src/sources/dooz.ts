@@ -159,7 +159,7 @@ export async function fetchDoozModel(
       IsCustomPage: true,
       IsMetaRequired: false,
       SortBy: 'Date: Newest',
-      MinYear: 1980,
+      MinYear: 2015,
       MaxYear: 2027,
       MinPrice: 0,
       MaxPrice: 100000,
