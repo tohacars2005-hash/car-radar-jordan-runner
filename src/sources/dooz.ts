@@ -1,7 +1,8 @@
-import { fetchWithTimeout, parseNumeric, parseYear, readJson } from '../http.js';
+﻿import { fetchWithTimeout, parseNumeric, parseYear, readJson } from '../http.js';
 import type { RawListing, SourceFetchResult, TargetModel } from '../types.js';
 
 const ENDPOINT = 'https://api.dooz.com/api/Post/SearchAds';
+const DETAILS_ENDPOINT = 'https://api.dooz.com/api/Post/GetPublicPost';
 const LIST_BASE = 'https://dooz.com/ar/سيارات-للبيع/';
 
 function sleep(ms: number): Promise<void> {
@@ -41,7 +42,7 @@ interface DoozResponse {
   AdsCount?: number;
 }
 
-function parseAds(ads: DoozAd[]): RawListing[] {
+export function parseAds(ads: DoozAd[]): RawListing[] {
   const out: RawListing[] = [];
   const seen = new Set<string>();
 
@@ -84,10 +85,55 @@ function parseAds(ads: DoozAd[]): RawListing[] {
       currency: 'JD',
       city: firstString(ad.CityArabicName, ad.CityName) || undefined,
       identity: `${title} ${structured}`,
-      structured
+      structured,
+      sourceSlug: slug || undefined
     });
   }
   return out;
+}
+
+/**
+ * Parse Dooz CreatedOn (Amman local time, no timezone) into UTC epoch ms.
+ * Returns null when invalid.
+ */
+export function parseDoozCreatedOnMs(value: unknown): number | null {
+  if (typeof value !== 'string') return null;
+  const s = value.trim();
+  if (!s) return null;
+  // e.g. "2026-12-27T14:34:51.07" (no TZ) => treat as +03:00 (Amman)
+  const hasTz = /(?:Z|[+\-]\d{2}:\d{2})$/i.test(s);
+  let iso = s;
+  // Trim fractional seconds to milliseconds for Date.parse stability
+  iso = iso.replace(/(\.\d{3})\d+/, '$1');
+  if (!hasTz) iso = `${iso}+03:00`;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export async function fetchDoozCreatedOnMs(sourceSlug: string, timeoutMs: number): Promise<number | null> {
+  try {
+    const response = await fetchWithTimeout(DETAILS_ENDPOINT, {
+      method: 'POST',
+      timeoutMs,
+      retries: 1,
+      noRetryStatuses: [400, 401, 403, 404, 429],
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/plain, */*',
+        Origin: 'https://dooz.com',
+        Referer: 'https://dooz.com/ar/cars-for-sale'
+      },
+      body: JSON.stringify({ PostSlug: sourceSlug, BasePostSlug: sourceSlug, AdNavigationIndex: 1, ViewerID: 0 })
+    });
+    if (!response.ok) return null;
+    const j = await readJson<any>(response, timeoutMs);
+    const data = j?.data || j?.Data || j;
+    const statusId = data?.StatusID ?? data?.StatusId ?? data?.statusId;
+    if (statusId !== undefined && statusId !== null && Number(statusId) !== 16) return null;
+    return parseDoozCreatedOnMs(data?.CreatedOn ?? data?.createdOn);
+  } catch {
+    return null;
+  }
 }
 
 /** Fetches real targeted Dooz Jordan search results for one exact model. */
@@ -102,16 +148,17 @@ export async function fetchDoozModel(
   let statusCode: number | undefined;
   let lastError: string | undefined;
   let pagesFetched = 0;
+  let httpPagesOk = 0;
 
   for (let page = 1; page <= maxPages; page++) {
     if (page > 1) await sleep(250);
     const body = {
       PageNO: page,
       ScreenName: 'Buy',
-      IsCustomPaid: true,
+      IsCustomPaid: null,
       IsCustomPage: true,
       IsMetaRequired: false,
-      SortBy: 1,
+      SortBy: 'Date: Newest',
       MinYear: 1980,
       MaxYear: 2027,
       MinPrice: 0,
@@ -125,7 +172,7 @@ export async function fetchDoozModel(
       const response = await fetchWithTimeout(ENDPOINT, {
         method: 'POST',
         timeoutMs,
-        retries: 1,
+        retries: 2,
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/plain, */*',
@@ -144,6 +191,7 @@ export async function fetchDoozModel(
         break;
       }
       data = await readJson<DoozResponse>(response, timeoutMs);
+      httpPagesOk++;
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
       break;
@@ -151,19 +199,27 @@ export async function fetchDoozModel(
 
     const ads = Array.isArray(data.ads) ? data.ads : [];
     const pageListings = parseAds(ads);
+    const rawSeen = new Set<string>();
     let added = 0;
+    for (const ad of ads) {
+      const ext = firstString((ad as any).PostID);
+      if (ext) rawSeen.add(ext);
+    }
     for (const item of pageListings) {
       if (seen.has(item.externalId)) continue;
       seen.add(item.externalId);
       listings.push(item);
       added++;
     }
-    if (added > 0) pagesFetched++;
+    if (ads.length > 0) pagesFetched++;
     const total = typeof data.AdsCount === 'number' ? data.AdsCount : Infinity;
-    if (ads.length === 0 || added === 0 || seen.size >= total) break;
+    // Stop when no raw ads, or we've seen all, or page gave nothing usable and also no new raw IDs.
+    if (ads.length === 0 || rawSeen.size === 0 || seen.size >= total) break;
+    // if raw ads exist but none added (all hidden price / filtered) keep going to next page to maximize recall
   }
 
-  const success = pagesFetched > 0 && listings.length > 0;
+  // Healthy if we got at least one valid HTTP page response from Dooz (even if priced listings were hidden).
+  const success = httpPagesOk > 0;
   return {
     source: 'dooz',
     modelKey: model.key,

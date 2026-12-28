@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+﻿import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TARGET_MODELS } from '../src/config.js';
 import { RadarDatabase } from '../src/db.js';
@@ -6,6 +6,8 @@ import { classifyListing, formatMatrixMessage, isExcludedAd, normalizeText, toMa
 import { inspectRoom, isValidRoomId, isValidRoomAlias, isValidUserId, sendTextMessage } from '../src/matrix.js';
 import { sendPendingListings, uniqueByDedupKey } from '../src/scanner.js';
 import type { RawListing } from '../src/types.js';
+import { parseDoozCreatedOnMs } from '../src/sources/dooz.js';
+import { isFreshOpenSooqListing } from '../src/freshness.js';
 
 function ad(overrides: Partial<RawListing> = {}): RawListing {
   return {
@@ -343,4 +345,46 @@ test('sendTextMessage honors M_LIMIT_EXCEEDED retry_after_ms with the same trans
     if (prevInterval === undefined) delete process.env.MATRIX_SEND_INTERVAL_MS;
     else process.env.MATRIX_SEND_INTERVAL_MS = prevInterval;
   }
+});
+
+import { parseDoozCreatedOnMs } from '../src/sources/dooz.js';
+import { isFreshOpenSooqListing } from '../src/freshness.js';
+
+test('isKnown does not treat different URL/externalId as duplicate just because fingerprint matches', () => {
+  const db = new RadarDatabase(':memory:');
+  const model = TARGET_MODELS[5]!;
+  const a = toMatchedListing(ad({ externalId: '111', url: 'https://jo.opensooq.com/ar/search/111', title: 'BYD Seal 2025', year: 2025, priceJod: 20000, identity: 'BYD Seal 2025' }), model);
+  const b = toMatchedListing(ad({ externalId: '222', url: 'https://jo.opensooq.com/ar/search/222', title: 'BYD Seal 2025', year: 2025, priceJod: 20000, identity: 'BYD Seal 2025' }), model);
+  // fingerprints match by design but they are different ads (different id/url)
+  assert.equal(a.fingerprint, b.fingerprint);
+  assert.notEqual(a.dedupKey, b.dedupKey);
+  assert.equal(db.insertListing(a), true);
+  assert.equal(db.insertListing(b), true);
+  assert.equal(db.getStats().total, 2);
+  db.close();
+});
+
+test('bot_state stores and updates values', () => {
+  const db = new RadarDatabase(':memory:');
+  assert.equal(db.getState('missing'), undefined);
+  db.setState('k', 'v1');
+  assert.equal(db.getState('k'), 'v1');
+  db.setState('k', 'v2');
+  assert.equal(db.getState('k'), 'v2');
+  db.close();
+});
+
+test('parseDoozCreatedOnMs parses Amman local timestamp', () => {
+  const ms = parseDoozCreatedOnMs('2026-12-27T14:34:51.07');
+  assert.equal(typeof ms, 'number');
+  // 14:34:51 Amman (+03:00) => 11:34:51 UTC
+  assert.equal(new Date(ms!).toISOString().startsWith('2026-12-27T11:34:51'), true);
+  assert.equal(parseDoozCreatedOnMs('bad'), null);
+});
+
+test('OpenSooq self freshness uses relative time text', () => {
+  const fresh = isFreshOpenSooqListing({ ...ad({ source: 'opensooq', externalId: '999' }), timeText: 'قبل ساعتين' } as any, [], Date.now(), 24);
+  const old = isFreshOpenSooqListing({ ...ad({ source: 'opensooq', externalId: '999' }), timeText: 'قبل 3 أشهر' } as any, [], Date.now(), 24);
+  assert.equal(fresh, true);
+  assert.equal(old, false);
 });

@@ -1,4 +1,4 @@
-import { DatabaseSync } from 'node:sqlite';
+﻿import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { TARGET_MODELS } from './config.js';
@@ -101,6 +101,11 @@ export class RadarDatabase {
         updated_at TEXT NOT NULL,
         PRIMARY KEY (model_key, model_id)
       );
+
+      CREATE TABLE IF NOT EXISTS bot_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     `);
     this.migrate();
     this.seedTaxonomy();
@@ -131,14 +136,27 @@ export class RadarDatabase {
     }
   }
 
+  getState(key: string): string | undefined {
+    const row = this.db.prepare('SELECT value FROM bot_state WHERE key = ?').get(key) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  setState(key: string, value: string): void {
+    this.db.prepare(`
+      INSERT INTO bot_state (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    `).run(key, value);
+  }
+
   /**
-   * Checks the three independent dedup keys before sending:
-   * source+externalId, canonical URL, and normalized content fingerprint.
+   * Checks stable dedup keys before sending: source+externalId and canonical URL.
+   * Fingerprint is kept for diagnostics only (not used as a dedup blocker) to avoid
+   * falsely treating distinct ads with similar titles as duplicates.
    */
   isKnown(listing: MatchedListing): boolean {
     const row = this.db
-      .prepare('SELECT 1 FROM listings WHERE dedup_key = ? OR url = ? OR fingerprint = ? LIMIT 1')
-      .get(listing.dedupKey, listing.url, listing.fingerprint);
+      .prepare('SELECT 1 FROM listings WHERE dedup_key = ? OR url = ? LIMIT 1')
+      .get(listing.dedupKey, listing.url);
     return row !== undefined;
   }
 
@@ -172,7 +190,8 @@ export class RadarDatabase {
           model: listing.model,
           trim: listing.trim,
           currency: listing.currency,
-          discoveredAt: listing.discoveredAt
+          discoveredAt: listing.discoveredAt,
+          sourceSlug: listing.sourceSlug
         })
       );
     return Number(result.changes) > 0;

@@ -90,6 +90,8 @@ jobs:
         if: inputs.mode == 'verify'
         env:
           MATRIX_BOT_TOKEN: ${{ secrets.MATRIX_BOT_TOKEN }}
+          MATRIX_REFRESH_TOKEN: ${{ secrets.MATRIX_REFRESH_TOKEN }}
+          MATRIX_OIDC_CLIENT_ID: ${{ secrets.MATRIX_OIDC_CLIENT_ID }}
         run: |
           set -euo pipefail
           node -e '

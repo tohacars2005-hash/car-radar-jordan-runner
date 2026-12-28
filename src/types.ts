@@ -1,4 +1,4 @@
-export type SourceName = 'opensooq' | 'dooz';
+﻿export type SourceName = 'opensooq' | 'dooz';
 
 export interface RawListing {
   source: SourceName;
@@ -17,6 +17,14 @@ export interface RawListing {
   /** Structured attributes only (no free-form title), when available. */
   structured: string;
   discoveredAt?: string;
+  /** OpenSooq listing-vas tags (e.g. ["pvu-30d"]). */
+  listingVas?: string;
+  /** OpenSooq visible time text (e.g. "قبل ساعتين"). */
+  timeText?: string;
+  /** OpenSooq JSON-LD priceValidUntil (ISO date). */
+  priceValidUntil?: string;
+  /** Dooz PostSlugAr/PostSlug for GetPublicPost. */
+  sourceSlug?: string;
 }
 
 export interface TargetModel {
@@ -26,6 +34,8 @@ export interface TargetModel {
   brand: string;
   /** Free-text query for OpenSooq SERP (?query=...). */
   openSooqQuery: string;
+  /** Extra OpenSooq query variants (Arabic/alternate spellings) to maximize recall. */
+  openSooqQueries?: string[];
   /** Verified Dooz taxonomy IDs from api/Post/getSearchData. */
   dooz: {
     makeId: string;

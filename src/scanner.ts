@@ -1,9 +1,10 @@
-import { TARGET_MODELS, type AppConfig } from './config.js';
+﻿import { TARGET_MODELS, type AppConfig } from './config.js';
 import { RadarDatabase, type ListingRow } from './db.js';
 import { classifyListing, formatMatrixMessage, toMatchedListing } from './matching.js';
 import { buildTestMessage, inspectRoom, isValidRoomId, isValidRoomAlias, joinRoom, sendTextMessage, whoami } from './matrix.js';
-import { fetchDoozModel } from './sources/dooz.js';
+import { fetchDoozCreatedOnMs, fetchDoozModel } from './sources/dooz.js';
 import { fetchOpenSooqModel } from './sources/opensooq.js';
+import { buildOpenSooqAnchors, isFreshOpenSooqListing } from './freshness.js';
 import type { MatchedListing, RawListing, ScanRunSummary, SourceFetchResult, SourceName, TargetModel } from './types.js';
 
 export interface ScanOptions {
@@ -15,6 +16,8 @@ export interface ScanOptions {
   send?: boolean;
   /** Send all currently listed baseline ads on a fresh DB (default: seed silently). */
   sendBaseline?: boolean;
+  /** Store discovered ads silently (should_notify=0) without sending. */
+  seedOnly?: boolean;
 }
 
 export interface ScanReport {
@@ -111,7 +114,7 @@ function pendingRowToListing(row: ListingRow): MatchedListing {
 export async function sendPendingListings(
   config: AppConfig,
   db: RadarDatabase,
-  limit = 80
+  limit = 120
 ): Promise<PendingDeliveryReport> {
   const failures: string[] = [];
   const sentMessages: PendingDeliveryReport['sentMessages'] = [];
@@ -143,6 +146,8 @@ export async function sendPendingListings(
 /** Full scan: 25 exact models × 2 sources, strict matching, SQLite dedup, Matrix delivery. */
 export async function runScan(config: AppConfig, db: RadarDatabase, options: ScanOptions = {}): Promise<ScanReport> {
   const startedAt = new Date().toISOString();
+  const nowMs = Date.now();
+  const seedOnly = options.seedOnly === true;
   const models = options.modelKeys?.length
     ? TARGET_MODELS.filter(m => options.modelKeys!.includes(m.key))
     : [...TARGET_MODELS];
@@ -157,7 +162,7 @@ export async function runScan(config: AppConfig, db: RadarDatabase, options: Sca
     fetchSource(job.source, job.model, config)
   );
 
-  // Aggregate per-source health honestly: a source is healthy only if real ads were extracted.
+  // Aggregate per-source health honestly: a source is healthy when at least one model fetch succeeded (HTTP/page-level evidence).
   if (!options.dryRun) {
     for (const source of ['opensooq', 'dooz'] as const) {
       const sourceResults = results.filter(r => r.source === source);
@@ -166,7 +171,7 @@ export async function runScan(config: AppConfig, db: RadarDatabase, options: Sca
       const firstFailed = sourceResults.find(r => !r.success);
       db.recordSourceResult(
         source,
-        okCount > 0 && count > 0,
+        okCount > 0,
         count,
         firstFailed?.statusCode,
         firstFailed?.error
@@ -178,6 +183,12 @@ export async function runScan(config: AppConfig, db: RadarDatabase, options: Sca
   const errors = results
     .filter(r => !r.success)
     .map(r => `${r.source}/${r.modelKey}: ${r.error ?? 'فشل غير معروف'}`);
+
+  // Build OpenSooq freshness anchors from all valid OpenSooq cards (before filtering to target matches).
+  const osAnchors = buildOpenSooqAnchors(
+    results.filter(r => r.source === 'opensooq' && r.success).flatMap(r => r.listings),
+    nowMs
+  );
 
   // Strict matching & cross-source dedup before any DB write or Matrix send.
   const seen = new Map<string, MatchedListing>();
@@ -205,20 +216,44 @@ export async function runScan(config: AppConfig, db: RadarDatabase, options: Sca
   const sentMessages: ScanReport['sentMessages'] = [];
   const sendErrors: string[] = [];
   const baseline =
-    !options.dryRun && db.getStats().total === 0 && options.sendBaseline !== true;
+    seedOnly || (!options.dryRun && db.getStats().total === 0 && options.sendBaseline !== true);
   const shouldSend = options.send !== false && Boolean(config.botToken) && !options.dryRun && !baseline;
+
+  // For Dooz freshness, only check unknown matched candidates (and only in normal mode).
+  const doozFreshMap = new Map<string, boolean>();
+  if (!options.dryRun && !baseline) {
+    const doozCandidates = matchedListings.filter(l => l.source === 'dooz' && !db.isKnown(l));
+    const checks = await mapWithConcurrency(doozCandidates, 6, async (l) => {
+      if (!l.sourceSlug) return { key: l.dedupKey, fresh: false };
+      const createdMs = await fetchDoozCreatedOnMs(l.sourceSlug, Math.min(config.requestTimeoutMs, 10000));
+      if (createdMs === null) return { key: l.dedupKey, fresh: false };
+      const ageMs = nowMs - createdMs;
+      return { key: l.dedupKey, fresh: ageMs <= 24 * 3600_000 && ageMs >= -15 * 60_000 };
+    });
+    for (const c of checks) doozFreshMap.set(c.key, c.fresh);
+  }
 
   if (!options.dryRun) {
     for (const listing of matchedListings) {
-      // First run seeds a clean dedup baseline (no flood of historical ads).
-      const inserted = db.insertListing(listing, !baseline);
+      let shouldNotify = false;
+      if (baseline) {
+        shouldNotify = false;
+      } else if (listing.source === 'opensooq') {
+        shouldNotify = isFreshOpenSooqListing(listing, osAnchors, nowMs, 24);
+      } else {
+        // Dooz: only notify when CreatedOn is verified fresh; unknown/missing => store silently.
+        if (db.isKnown(listing)) {
+          shouldNotify = false;
+        } else {
+          shouldNotify = doozFreshMap.get(listing.dedupKey) === true;
+        }
+      }
+      const inserted = db.insertListing(listing, shouldNotify);
       if (inserted) newAds++;
     }
   }
 
   if (shouldSend) {
-    // Delivers only ads already saved in SQLite (including those inserted above),
-    // marking each sent immediately on success; failures remain pending for retry.
     const delivery = await sendPendingListings(config, db);
     sent = delivery.sent;
     sendFailures = delivery.failures.length;
@@ -241,6 +276,8 @@ export async function runScan(config: AppConfig, db: RadarDatabase, options: Sca
   if (!options.dryRun) {
     db.recordScanRun(summary, {
       baseline,
+      seedOnly,
+      osAnchors: osAnchors.length,
       perModelRaw: Object.fromEntries(rawByModel),
       perModelSources: Object.fromEntries([...byModel].map(([k, v]) => [k, [...v]])),
       sourceErrors: errors,

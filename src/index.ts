@@ -1,4 +1,4 @@
-import { getConfig, loadDotEnv, TARGET_MODELS } from './config.js';
+﻿import { getConfig, loadDotEnv, TARGET_MODELS } from './config.js';
 import { RadarDatabase } from './db.js';
 import { fetchWithTimeout } from './http.js';
 import { classifyListing, formatMatrixMessage, toMatchedListing } from './matching.js';
@@ -165,9 +165,11 @@ async function main(): Promise<void> {
     if (has('--once') || has('--dry-run')) {
       const dryRun = has('--dry-run');
       const modelKeys = option('--models')?.split(',');
+      const seedOnly = has('--seed-only') || process.env.SEED_ONLY === 'true';
       const report = await runScan(config, db, {
         dryRun,
-        send: !has('--no-send'),
+        seedOnly,
+        send: !has('--no-send') && !seedOnly,
         sendBaseline: config.sendBaseline || has('--send-baseline'),
         modelKeys
       });
