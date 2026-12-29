@@ -1,4 +1,5 @@
 ﻿import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { TARGET_MODELS } from './config.js';
@@ -20,6 +21,12 @@ export interface ListingRow {
   first_seen_at: string;
   sent_at: string | null;
   event_id: string | null;
+  should_notify?: number;
+  send_txn_id?: string | null;
+  send_attempts?: number;
+  next_attempt_at?: string | null;
+  last_send_error?: string | null;
+  timeline_verified_at?: string | null;
 }
 
 export interface SourceHealthRow {
@@ -30,6 +37,12 @@ export interface SourceHealthRow {
   consecutive_failures: number;
   last_listings_count: number;
   updated_at: string | null;
+}
+
+export interface GetUnsentOptions {
+  /** When true, skip rows whose next_attempt_at is in the future (backoff). Default false. */
+  respectBackoff?: boolean;
+  nowIso?: string;
 }
 
 /** Persistent SQLite store (built-in node:sqlite — zero paid services, zero native addons). */
@@ -111,11 +124,22 @@ export class RadarDatabase {
     this.seedTaxonomy();
   }
 
-  /** Adds should_notify to databases created by earlier versions. */
+  /** Additive, non-destructive migrations for databases created by earlier versions. */
   private migrate(): void {
     const columns = this.db.prepare('PRAGMA table_info(listings)').all() as unknown as Array<{ name: string }>;
-    if (!columns.some(c => c.name === 'should_notify')) {
+    const names = new Set(columns.map(c => c.name));
+    if (!names.has('should_notify')) {
       this.db.exec('ALTER TABLE listings ADD COLUMN should_notify INTEGER NOT NULL DEFAULT 1');
+    }
+    const additive: Array<[string, string]> = [
+      ['send_txn_id', 'TEXT'],
+      ['send_attempts', 'INTEGER NOT NULL DEFAULT 0'],
+      ['next_attempt_at', 'TEXT'],
+      ['last_send_error', 'TEXT'],
+      ['timeline_verified_at', 'TEXT']
+    ];
+    for (const [name, type] of additive) {
+      if (!names.has(name)) this.db.exec(`ALTER TABLE listings ADD COLUMN ${name} ${type}`);
     }
   }
 
@@ -133,6 +157,32 @@ export class RadarDatabase {
       for (const modelId of model.dooz.modelIds) {
         stmt.run(model.key, model.dooz.makeId, modelId, model.name, now);
       }
+    }
+  }
+
+  /** Runs a multi-step write atomically (IMMEDIATE write transaction, rollback on error). */
+  runInTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback failure
+      }
+      throw error;
+    }
+  }
+
+  /** Flushes WAL frames into the main SQLite file (safe point-in-time copy while single writer is idle). */
+  checkpoint(): void {
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Non-fatal: main DB file remains consistent via SQLite transactions.
     }
   }
 
@@ -160,7 +210,7 @@ export class RadarDatabase {
     return row !== undefined;
   }
 
-  /** Inserts a new ad; returns true only when this exact ad was not stored before. */
+  /** Inserts a new ad; returns true only when this exact ad was not stored before. Never mutates existing rows. */
   insertListing(listing: MatchedListing, shouldNotify = true): boolean {
     if (this.isKnown(listing)) return false;
     const now = new Date().toISOString();
@@ -191,23 +241,123 @@ export class RadarDatabase {
           trim: listing.trim,
           currency: listing.currency,
           discoveredAt: listing.discoveredAt,
-          sourceSlug: listing.sourceSlug
+          sourceSlug: listing.sourceSlug,
+          timeText: listing.timeText,
+          listingVas: listing.listingVas
         })
       );
     return Number(result.changes) > 0;
   }
 
+  /** Marks an ad sent only with a non-empty Matrix event_id; never overwrites prior sent_at/event_id. */
   markSent(dedupKey: string, eventId: string): void {
+    const clean = (eventId ?? '').trim();
+    if (!clean) throw new Error('markSent requires a non-empty Matrix event_id');
     this.db
-      .prepare('UPDATE listings SET sent_at = ?, event_id = ? WHERE dedup_key = ?')
-      .run(new Date().toISOString(), eventId, dedupKey);
+      .prepare(`
+        UPDATE listings
+        SET sent_at = COALESCE(sent_at, ?),
+            event_id = COALESCE(event_id, ?),
+            next_attempt_at = NULL,
+            last_send_error = NULL
+        WHERE dedup_key = ?
+      `)
+      .run(new Date().toISOString(), clean, dedupKey);
   }
 
-  /** Returns ads stored earlier whose Matrix send failed, for retry on the next scan. */
-  getUnsent(): ListingRow[] {
+  /**
+   * Deterministic per-ad Matrix transaction ID (txnId).
+   * Derived from dedup_key so even if the ephemeral container dies after Matrix accepted the PUT
+   * and BEFORE SQLite was pushed to git, the next runner generates the EXACT same txnId and
+   * Matrix deduplicates the retry (returning the original event_id instead of a second message).
+   */
+  ensureSendTxnId(dedupKey: string): string {
+    const deterministic = 'crj-' + createHash('sha256').update('car-radar-jordan-matrix-txn:' + dedupKey).digest('hex').slice(0, 32);
+    this.db.prepare('UPDATE listings SET send_txn_id = COALESCE(send_txn_id, ?) WHERE dedup_key = ?').run(deterministic, dedupKey);
+    const row = this.db.prepare('SELECT send_txn_id FROM listings WHERE dedup_key = ?').get(dedupKey) as { send_txn_id: string | null } | undefined;
+    return row?.send_txn_id || deterministic;
+  }
+
+  recordSendFailure(dedupKey: string, error: string, options: { backoff?: boolean } = {}): void {
+    const backoff = options.backoff === true;
+    const row = this.db.prepare('SELECT COALESCE(send_attempts, 0) AS n FROM listings WHERE dedup_key = ?').get(dedupKey) as { n: number } | undefined;
+    const attempts = (row?.n ?? 0) + 1;
+    const nextAttemptAt = backoff
+      ? new Date(Date.now() + Math.min(15 * 60_000, 30_000 * 2 ** Math.min(attempts - 1, 6))).toISOString()
+      : null;
+    const msg = (error || 'فشل غير معروف').slice(0, 500);
+    this.db
+      .prepare('UPDATE listings SET send_attempts = ?, last_send_error = ?, next_attempt_at = ? WHERE dedup_key = ? AND sent_at IS NULL')
+      .run(attempts, msg, nextAttemptAt, dedupKey);
+  }
+
+  setTimelineVerified(dedupKey: string, atIso = new Date().toISOString()): void {
+    this.db.prepare('UPDATE listings SET timeline_verified_at = ? WHERE dedup_key = ?').run(atIso, dedupKey);
+  }
+
+  /** Returns ads stored for notification whose Matrix send has not succeeded. Default ignores backoff. */
+  getUnsent(limit = 200, options: GetUnsentOptions = {}): ListingRow[] {
+    if (options.respectBackoff) {
+      const nowIso = options.nowIso ?? new Date().toISOString();
+      return this.db
+        .prepare(`
+          SELECT * FROM listings
+          WHERE sent_at IS NULL AND should_notify = 1
+            AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+          ORDER BY COALESCE(next_attempt_at, first_seen_at) ASC, id ASC
+          LIMIT ?
+        `)
+        .all(nowIso, limit) as unknown as ListingRow[];
+    }
     return this.db
-      .prepare('SELECT * FROM listings WHERE sent_at IS NULL AND should_notify = 1 ORDER BY id ASC LIMIT 100')
-      .all() as unknown as ListingRow[];
+      .prepare(`
+        SELECT * FROM listings
+        WHERE sent_at IS NULL AND should_notify = 1
+        ORDER BY id ASC
+        LIMIT ?
+      `)
+      .all(limit) as unknown as ListingRow[];
+  }
+
+  /** Highest numeric OpenSooq external_id ever observed in SQLite (never exceeds current creation frontier). */
+  getOpenSooqMaxExternalId(): number {
+    const row = this.db
+      .prepare(`SELECT MAX(CAST(external_id AS INTEGER)) AS m FROM listings WHERE source = 'opensooq' AND external_id GLOB '[0-9]*'`)
+      .get() as { m: number | null } | undefined;
+    return row?.m && Number.isFinite(row.m) ? Number(row.m) : 0;
+  }
+
+  /** Bot-eligible rows (canonical 26 model keys, year 0 or 2015..2027, price 0..100000 non-null) for website sync. Read-only w.r.t. notification state. */
+  getBotEligibleForWebsite(options: { beforeId?: number; limit?: number } = {}): ListingRow[] {
+    const keys = TARGET_MODELS.map(m => m.key);
+    const placeholders = keys.map(() => '?').join(',');
+    const limit = Math.min(1000, Math.max(1, Math.floor(options.limit ?? 200)));
+    const beforeClause = options.beforeId && options.beforeId > 0 ? 'AND id < ?' : '';
+    const params: Array<string | number> = [...keys];
+    if (options.beforeId && options.beforeId > 0) params.push(options.beforeId);
+    params.push(limit);
+    return this.db
+      .prepare(`
+        SELECT * FROM listings
+        WHERE model_key IN (${placeholders})
+          AND (year = 0 OR (year BETWEEN 2015 AND 2027))
+          AND price_jod IS NOT NULL AND price_jod >= 0 AND price_jod <= 100000
+          AND source IN ('opensooq', 'dooz')
+          AND external_id != '' AND url != ''
+          ${beforeClause}
+        ORDER BY id DESC
+        LIMIT ?
+      `)
+      .all(...params) as unknown as ListingRow[];
+  }
+
+  getListingsByDedupKeys(dedupKeys: string[]): ListingRow[] {
+    const clean = [...new Set(dedupKeys.filter(Boolean))].slice(0, 500);
+    if (clean.length === 0) return [];
+    const placeholders = clean.map(() => '?').join(',');
+    return this.db
+      .prepare(`SELECT * FROM listings WHERE dedup_key IN (${placeholders})`)
+      .all(...clean) as unknown as ListingRow[];
   }
 
   getStats(): {
@@ -247,7 +397,7 @@ export class RadarDatabase {
     return this.db.prepare('SELECT * FROM source_health ORDER BY source').all() as unknown as SourceHealthRow[];
   }
 
-  /** Records per-source health; partial query failures preserve last_success_at. */
+  /** Records per-source health with real consecutive failure counter and last_status_code. */
   recordSourceResult(
     source: SourceName,
     ok: boolean,
@@ -264,7 +414,7 @@ export class RadarDatabase {
           last_success_at = CASE WHEN excluded.last_success_at IS NOT NULL THEN excluded.last_success_at ELSE source_health.last_success_at END,
           last_error = excluded.last_error,
           last_status_code = excluded.last_status_code,
-          consecutive_failures = excluded.consecutive_failures,
+          consecutive_failures = CASE WHEN excluded.last_success_at IS NOT NULL THEN 0 ELSE COALESCE(source_health.consecutive_failures, 0) + 1 END,
           last_listings_count = excluded.last_listings_count,
           updated_at = excluded.updated_at
       `)
@@ -305,6 +455,10 @@ export class RadarDatabase {
   }
 
   close(): void {
-    this.db.close();
+    try {
+      this.checkpoint();
+    } finally {
+      this.db.close();
+    }
   }
 }

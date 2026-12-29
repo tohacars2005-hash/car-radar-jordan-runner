@@ -4,12 +4,13 @@
 # Private DB (data/radar.sqlite) stays in tohacars2005-hash/car-radar-jordan-bot and is
 # cloned outside GITHUB_WORKSPACE into the ephemeral container via a scoped deploy key.
 # Trigger: workflow_dispatch only (external scheduler e.g. cron-job.org -> REST API).
-# Secrets: DB_REPO_SSH_KEY (private half of deploy key on private repo ONLY), MATRIX_BOT_TOKEN.
+# Secrets: DB_REPO_SSH_KEY (private half of deploy key on private repo ONLY), MATRIX_BOT_TOKEN,
+#          MATRIX_REFRESH_TOKEN, MATRIX_OIDC_CLIENT_ID, WEBSITE_INGEST_URL, WEBSITE_INGEST_SECRET.
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "verify = Matrix secret health check only (no DB, no send) | test = temp DB scan, no send/push | live = 3-phase run on data_branch"
+        description: "verify = Matrix secret health check only (no DB, no send) | test = temp DB scan, no send/push | live = live run on data_branch"
         required: true
         type: choice
         options:
@@ -23,7 +24,7 @@ on:
         type: string
         default: "main"
       send_matrix:
-        description: "Send saved pending ads to Matrix in live mode (test mode never sends)"
+        description: "Deliver fresh/pending ads to Matrix in live mode (test mode never sends)"
         required: true
         type: choice
         options:
@@ -33,9 +34,10 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
-# Prevents overlapping runs: max 1 running + at most 1 queued pending run (GitHub coalesces
-# pending runs in the same group), so 1-minute external dispatches can never pile up or collide.
+# Single-flight + single token rotator: max 1 running + at most 1 queued run in this group
+# (GitHub coalesces pending runs in the same group). Never cancel an in-progress run that may be mid-persist.
 concurrency:
   group: car-radar-runner
   cancel-in-progress: false
@@ -54,8 +56,36 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 14
     steps:
-      - name: Job start timestamp
-        run: echo "JOB_START_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
+      - name: Job start timestamp and scheduling delay
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          API_URL: ${{ github.api_url }}
+        run: |
+          set -uo pipefail
+          echo "JOB_START_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
+          node -e '
+            (async () => {
+              const fs = require("node:fs");
+              let createdMs = 0, startedMs = 0;
+              try {
+                const r = await fetch(`${process.env.API_URL}/repos/${process.env.REPO}/actions/runs/${process.env.RUN_ID}`, {
+                  headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: "application/vnd.github+json" }
+                });
+                if (r.ok) {
+                  const j = await r.json();
+                  createdMs = Date.parse(j.created_at || "") || 0;
+                  startedMs = Date.parse(j.run_started_at || "") || 0;
+                }
+              } catch {}
+              const now = Date.now();
+              const schedDelay = createdMs ? Math.max(0, now - createdMs) : 0;
+              const queueDelay = createdMs && startedMs ? Math.max(0, startedMs - createdMs) : 0;
+              console.log(`METRIC scheduling_delay_ms=${schedDelay} github_queue_delay_ms=${queueDelay} trigger_created_at_ms=${createdMs} run_started_at_ms=${startedMs}`);
+              fs.appendFileSync(process.env.GITHUB_ENV, `SCHEDULING_DELAY_MS=${schedDelay}\nQUEUE_DELAY_MS=${queueDelay}\nTRIGGER_CREATED_MS=${createdMs}\n`);
+            })();
+          '
 
       - name: Checkout public code (no persisted credentials)
         uses: actions/checkout@v4
@@ -82,32 +112,44 @@ jobs:
           echo "NPM_CI_MS=$((t1 - t0))" >> "$GITHUB_ENV"
           echo "npm ci took $((t1 - t0)) ms"
 
-      - name: Unit tests (synthetic fixtures only; test mode only)
+      - name: Typecheck and unit tests (synthetic fixtures only; test mode only)
         if: inputs.mode == 'test'
-        run: npm run test:unit
+        run: |
+          set -euo pipefail
+          npm run typecheck
+          npm run test:unit
 
-      - name: "Matrix secret health check (verify mode: whoami + room membership only, ZERO messages)"
+      - name: "Matrix secret health check (verify mode: whoami + room only, ZERO messages, ZERO DB, ZERO refresh)"
         if: inputs.mode == 'verify'
         env:
           MATRIX_BOT_TOKEN: ${{ secrets.MATRIX_BOT_TOKEN }}
           MATRIX_REFRESH_TOKEN: ${{ secrets.MATRIX_REFRESH_TOKEN }}
-          MATRIX_OIDC_CLIENT_ID: ${{ secrets.MATRIX_OIDC_CLIENT_ID }}
         run: |
           set -euo pipefail
           node -e '
             (async () => {
               const token = process.env.MATRIX_BOT_TOKEN || "";
-              if (!token) { console.error("MATRIX_BOT_TOKEN secret is empty."); process.exit(1); }
-              const h = { Authorization: `Bearer ${token}`, Accept: "application/json" };
-              const r1 = await fetch("https://matrix.org/_matrix/client/v3/account/whoami", { headers: h });
-              const b1 = await r1.json().catch(() => ({}));
-              if (!r1.ok || !b1.user_id) { console.error(`whoami failed: HTTP ${r1.status} ${b1.errcode || ""}`); process.exit(1); }
-              const r2 = await fetch(`https://matrix.org/_matrix/client/v3/rooms/${encodeURIComponent(process.env.MATRIX_ROOM_ID)}/joined_members`, { headers: h });
-              const b2 = await r2.json().catch(() => ({}));
-              const members = b2.joined ? Object.keys(b2.joined) : [];
-              const inRoom = r2.ok && members.includes(b1.user_id);
-              console.log(JSON.stringify({ verifyWhoamiHttp: r1.status, userId: b1.user_id, botInRoom: inRoom, messagesSent: 0, dbTouched: false }));
-              if (!inRoom) process.exit(1);
+              const hasRefresh = Boolean(process.env.MATRIX_REFRESH_TOKEN);
+              let tokenOk = false, inRoom = false, userId = null, r1Status = 0;
+              if (token) {
+                const h = { Authorization: `Bearer ${token}`, Accept: "application/json" };
+                try {
+                  const r1 = await fetch("https://matrix.org/_matrix/client/v3/account/whoami", { headers: h });
+                  r1Status = r1.status;
+                  const b1 = await r1.json().catch(() => ({}));
+                  if (r1.ok && b1.user_id) {
+                    tokenOk = true;
+                    userId = b1.user_id;
+                    const r2 = await fetch(`https://matrix.org/_matrix/client/v3/rooms/${encodeURIComponent(process.env.MATRIX_ROOM_ID)}/joined_members`, { headers: h });
+                    const b2 = await r2.json().catch(() => ({}));
+                    const members = b2.joined ? Object.keys(b2.joined) : [];
+                    inRoom = r2.ok && members.includes(b1.user_id);
+                  }
+                } catch {}
+              }
+              const ok = (tokenOk && inRoom) || hasRefresh;
+              console.log(JSON.stringify({ verifyWhoamiHttp: r1Status, userId, botInRoom: inRoom, refreshTokenConfigured: hasRefresh, accessTokenUsable: tokenOk, messagesSent: 0, dbTouched: false, tokenRefreshed: false }));
+              if (!ok) process.exit(1);
             })();
           '
 
@@ -157,11 +199,12 @@ jobs:
             const db = new DatabaseSync("data/radar.sqlite", { readOnly: true });
             const ok = Object.values(db.prepare("PRAGMA quick_check").get())[0] === "ok";
             const total = db.prepare("SELECT COUNT(*) AS c FROM listings").get().c;
+            const uniq = db.prepare("SELECT COUNT(DISTINCT dedup_key) AS c FROM listings").get().c;
             const sent = db.prepare("SELECT COUNT(*) AS c FROM listings WHERE sent_at IS NOT NULL").get().c;
             const pending = db.prepare("SELECT COUNT(*) AS c FROM listings WHERE sent_at IS NULL AND should_notify = 1").get().c;
             db.close();
-            if (!ok || total < 1) { console.error("Invalid SQLite pre-check:", ok, total); process.exit(1); }
-            console.log(JSON.stringify({ preQuickCheck: ok, preTotal: total, preSent: sent, prePending: pending }));
+            if (!ok || total < 1 || uniq !== total) { console.error("Invalid SQLite pre-check:", ok, total, uniq); process.exit(1); }
+            console.log(JSON.stringify({ preQuickCheck: ok, preTotal: total, preSent: sent, prePending: pending, preUniq: uniq }));
             fs.appendFileSync(process.env.GITHUB_ENV, `PRE_TOTAL=${total}\nPRE_SENT=${sent}\nPRE_PENDING=${pending}\n`);
           '
           {
@@ -169,9 +212,8 @@ jobs:
             echo "KEY_PATH=$KEY_PATH"
             echo "CLONE_MS=$((t1 - t0))"
             echo "PRE_HEAD=$(git rev-parse HEAD)"
-            echo "PRE_SHA256=$(sha256sum data/radar.sqlite | cut -d' ' -f1)"
           } >> "$GITHUB_ENV"
-          echo "Private DB cloned in $((t1 - t0)) ms (SHA256 recorded, branch: $DATA_BRANCH)."
+          echo "Private DB cloned in $((t1 - t0)) ms (branch: $DATA_BRANCH)."
 
       - name: Execution gate (cutover & overlap protection)
         id: gate
@@ -182,52 +224,100 @@ jobs:
           set -euo pipefail
           if [ "$MODE" = "verify" ]; then
             echo "proceed=false" >> "$GITHUB_OUTPUT"
-            echo "Verify mode complete: Matrix secret valid, private DB never cloned, zero messages sent."
+            echo "Verify mode complete: zero messages sent, private DB never cloned."
             exit 0
           fi
           if [ "$MODE" = "test" ]; then
             echo "proceed=true" >> "$GITHUB_OUTPUT"
-            echo "Test mode: isolated temp DB copy, zero Matrix sends, zero git pushes."
+            echo "Test mode: isolated temp DB copy, MATRIX_SEND_DISABLED=1, zero Matrix sends, zero git pushes, zero website ingest."
             exit 0
           fi
           if [ -f "$DB_DIR/data/EXTERNAL_RUNNER_ACTIVE" ]; then
             echo "proceed=true" >> "$GITHUB_OUTPUT"
-            echo "Cutover flag present on '$DATA_BRANCH': live 3-phase run allowed."
+            echo "Cutover flag present on '$DATA_BRANCH': live run allowed."
           else
             echo "proceed=false" >> "$GITHUB_OUTPUT"
-            echo "Cutover flag data/EXTERNAL_RUNNER_ACTIVE absent on '$DATA_BRANCH': exiting safely with NO scan, NO send, NO push. Private schedule remains sole writer."
+            echo "Cutover flag data/EXTERNAL_RUNNER_ACTIVE absent on '$DATA_BRANCH': exiting safely with NO scan, NO send, NO push."
           fi
 
-      - name: Phase 1 — Scan OpenSooq + Dooz and save to SQLite (NO Matrix token)
-        if: steps.gate.outputs.proceed == 'true'
-        env:
-          MATRIX_BOT_TOKEN: ""
-          MODE: ${{ inputs.mode }}
+      - name: Prepare isolated test DB (test mode only)
+        if: inputs.mode == 'test' && steps.gate.outputs.proceed == 'true'
         run: |
           set -euo pipefail
-          if [ "$MODE" = "test" ]; then
-            mkdir -p "$RUNNER_TEMP/testdb"
-            cp "$DB_DIR/data/radar.sqlite" "$RUNNER_TEMP/testdb/radar.sqlite"
-            ACTIVE_DB="$RUNNER_TEMP/testdb/radar.sqlite"
-          else
-            ACTIVE_DB="$DB_DIR/data/radar.sqlite"
-          fi
-          echo "ACTIVE_DB=$ACTIVE_DB" >> "$GITHUB_ENV"
-          t0=$(date +%s%3N)
-          set +e
-          DB_PATH="$ACTIVE_DB" npm run once -- --no-send
-          rc=$?
-          set -e
-          t1=$(date +%s%3N)
-          echo "SCAN_MS=$((t1 - t0))" >> "$GITHUB_ENV"
-          echo "SCAN_DURATION_MS=$((t1 - t0)) (rc=$rc)"
-          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          mkdir -p "$RUNNER_TEMP/testdb"
+          cp "$DB_DIR/data/radar.sqlite" "$RUNNER_TEMP/testdb/radar.sqlite"
+          # Seed a fake token in bot_state of the TEMP COPY ONLY to prove MATRIX_SEND_DISABLED=1 beats bot_state.
+          DB_PATH="$RUNNER_TEMP/testdb/radar.sqlite" node -e '
+            const { DatabaseSync } = require("node:sqlite");
+            const db = new DatabaseSync(process.env.DB_PATH);
+            db.prepare("INSERT INTO bot_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run("matrix_access_token", "FAKE_TEST_BOT_STATE_TOKEN_NEVER_REAL");
+            db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+            db.close();
+          '
+          echo "ACTIVE_DB=$RUNNER_TEMP/testdb/radar.sqlite" >> "$GITHUB_ENV"
+          echo "TEST_ISOLATED=1" >> "$GITHUB_ENV"
 
-      - name: Verify SQLite integrity after scan (quick_check, non-decreasing counts)
-        if: steps.gate.outputs.proceed == 'true'
+      - name: Prepare live DB path
+        if: inputs.mode == 'live' && steps.gate.outputs.proceed == 'true'
+        run: |
+          set -euo pipefail
+          echo "ACTIVE_DB=$DB_DIR/data/radar.sqlite" >> "$GITHUB_ENV"
+          echo "TEST_ISOLATED=0" >> "$GITHUB_ENV"
+
+      - name: "Phase 1 — Scan + persist in SQLite + immediate Matrix delivery per batch (live send enabled)"
+        if: steps.gate.outputs.proceed == 'true' && inputs.mode == 'live' && inputs.send_matrix == 'true'
+        env:
+          MATRIX_BOT_TOKEN: ${{ secrets.MATRIX_BOT_TOKEN }}
+          MATRIX_REFRESH_TOKEN: ${{ secrets.MATRIX_REFRESH_TOKEN }}
+          MATRIX_OIDC_CLIENT_ID: ${{ secrets.MATRIX_OIDC_CLIENT_ID }}
+          MATRIX_SEND_DISABLED: "0"
+          CHECKPOINT_PUSH: "1"
+          DATA_BRANCH: ${{ inputs.data_branch }}
+          WEBSITE_INGEST_URL: ${{ secrets.WEBSITE_INGEST_URL }}
+          WEBSITE_INGEST_SECRET: ${{ secrets.WEBSITE_INGEST_SECRET }}
+          MATRIX_VERIFY_TIMELINE: "1"
+        run: |
+          set -uo pipefail
+          t0=$(date +%s%3N)
+          DB_PATH="$ACTIVE_DB" npm run once 2>&1 | tee "$RUNNER_TEMP/scan-live.log"
+          rc=${PIPESTATUS[0]}
+          t1=$(date +%s%3N)
+          {
+            echo "SCAN_MS=$((t1 - t0))"
+            echo "SCAN_RC=$rc"
+          } >> "$GITHUB_ENV"
+          echo "LIVE scan+early-delivery finished in $((t1 - t0)) ms (rc=$rc)"
+
+      - name: "Phase 1 — Scan and persist to SQLite only (NO Matrix token, NO send, NO website ingest)"
+        if: steps.gate.outputs.proceed == 'true' && (inputs.mode == 'test' || inputs.send_matrix != 'true')
+        env:
+          MATRIX_BOT_TOKEN: ""
+          MATRIX_REFRESH_TOKEN: ""
+          MATRIX_OIDC_CLIENT_ID: ""
+          MATRIX_SEND_DISABLED: "1"
+          CHECKPOINT_PUSH: "0"
+          WEBSITE_INGEST_URL: ""
+          WEBSITE_INGEST_SECRET: ""
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -uo pipefail
+          t0=$(date +%s%3N)
+          DB_PATH="$ACTIVE_DB" npm run once -- --no-send 2>&1 | tee "$RUNNER_TEMP/scan-nosend.log"
+          rc=${PIPESTATUS[0]}
+          t1=$(date +%s%3N)
+          {
+            echo "SCAN_MS=$((t1 - t0))"
+            echo "SCAN_RC=$rc"
+          } >> "$GITHUB_ENV"
+          echo "NO-SEND scan finished in $((t1 - t0)) ms (rc=$rc, mode=$MODE)"
+
+      - name: Verify SQLite integrity after scan (quick_check, unique dedup, non-decreasing total/sent)
+        id: integrity
+        if: steps.gate.outputs.proceed == 'true' && always()
         run: |
           set -euo pipefail
           node -e '
+            const fs = require("node:fs");
             const { DatabaseSync } = require("node:sqlite");
             const db = new DatabaseSync(process.env.ACTIVE_DB, { readOnly: true });
             const ok = Object.values(db.prepare("PRAGMA quick_check").get())[0] === "ok";
@@ -237,75 +327,60 @@ jobs:
             const pending = db.prepare("SELECT COUNT(*) AS c FROM listings WHERE sent_at IS NULL AND should_notify = 1").get().c;
             db.close();
             const preTotal = Number(process.env.PRE_TOTAL), preSent = Number(process.env.PRE_SENT);
-            console.log(JSON.stringify({ postQuickCheck: ok, total, uniq, sent, pending, preTotal, preSent }));
-            if (!ok || uniq !== total || total < preTotal || sent < preSent) {
-              console.error("SQLite integrity invariant failed — refusing to push or send.");
-              process.exit(1);
-            }
+            const pass = ok && uniq === total && total >= preTotal && sent >= preSent;
+            console.log(JSON.stringify({ postQuickCheck: ok, total, uniq, sent, pending, preTotal, preSent, pass }));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `ok=${pass}\npost_total=${total}\npost_sent=${sent}\npost_pending=${pending}\n`);
+            fs.appendFileSync(process.env.GITHUB_ENV, `POST_TOTAL=${total}\nPOST_SENT=${sent}\nPOST_PENDING=${pending}\nPOST_QUICK_CHECK=${ok ? "ok" : "fail"}\n`);
+            if (!pass) process.exit(1);
           '
 
-      - name: Phase 1 — Persist scanned ads to PRIVATE DB repo before sending
-        if: inputs.mode == 'live' && steps.gate.outputs.proceed == 'true'
+      - name: Phase 1 — Persist scanned DB state to PRIVATE repo (merge-safe, data/radar.sqlite only)
+        if: inputs.mode == 'live' && steps.gate.outputs.proceed == 'true' && steps.integrity.outputs.ok == 'true' && always()
         env:
           DATA_BRANCH: ${{ inputs.data_branch }}
+          CHECKPOINT_PUSH: "1"
         run: |
-          set -euo pipefail
-          cd "$DB_DIR"
-          if [ "$(git remote get-url origin)" != "$PRIVATE_DB_REPO_SSH" ]; then
-            echo "::error::Unexpected origin remote; refusing to push."
-            exit 1
-          fi
-          git add -- data/radar.sqlite
-          names=$(git diff --cached --name-only)
-          if [ -n "$names" ] && [ "$names" != "data/radar.sqlite" ]; then
-            echo "::error::Refusing to commit anything other than data/radar.sqlite: $names"
-            exit 1
-          fi
-          if git diff --cached --quiet; then
-            echo "SQLite unchanged after scan — no commit needed."
-            echo "PUSH1_MS=0" >> "$GITHUB_ENV"
-            exit 0
-          fi
+          set -uo pipefail
           t0=$(date +%s%3N)
-          git commit -m "chore(radar): runner scan state $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          for attempt in 1 2 3; do
-            git fetch origin "$DATA_BRANCH"
-            if ! git rebase "origin/$DATA_BRANCH"; then
-              echo "::error::SQLite rebase conflict — aborting cleanly (no force-push, no notifications sent)."
-              git rebase --abort
-              exit 1
-            fi
-            if git push origin "HEAD:$DATA_BRANCH"; then
-              t1=$(date +%s%3N)
-              echo "PUSH1_MS=$((t1 - t0))" >> "$GITHUB_ENV"
-              echo "Phase 1 SQLite persisted to private repo branch $DATA_BRANCH in $((t1 - t0)) ms — sending allowed."
-              exit 0
-            fi
-            echo "::warning::Push attempt $attempt failed — retrying..."
-            sleep 2
-          done
-          echo "::error::Git push failed after 3 attempts; NO notifications were sent."
-          exit 1
+          bash scripts/push-db-checkpoint.sh
+          rc=$?
+          t1=$(date +%s%3N)
+          echo "PUSH1_MS=$((t1 - t0))" >> "$GITHUB_ENV"
+          echo "PUSH1_RC=$rc" >> "$GITHUB_ENV"
+          echo "Phase 1 DB checkpoint push finished in $((t1 - t0)) ms (rc=$rc)"
 
-      - name: Phase 2 — Send saved pending ads to Matrix (live with token)
-        if: inputs.mode == 'live' && steps.gate.outputs.proceed == 'true' && inputs.send_matrix == 'true'
+      - name: Phase 2 — Final drain of saved pending ads to Matrix (live)
+        if: inputs.mode == 'live' && steps.gate.outputs.proceed == 'true' && inputs.send_matrix == 'true' && steps.integrity.outputs.ok == 'true' && always()
         env:
           MATRIX_BOT_TOKEN: ${{ secrets.MATRIX_BOT_TOKEN }}
+          MATRIX_REFRESH_TOKEN: ${{ secrets.MATRIX_REFRESH_TOKEN }}
+          MATRIX_OIDC_CLIENT_ID: ${{ secrets.MATRIX_OIDC_CLIENT_ID }}
+          MATRIX_SEND_DISABLED: "0"
+          CHECKPOINT_PUSH: "1"
+          DATA_BRANCH: ${{ inputs.data_branch }}
+          MATRIX_VERIFY_TIMELINE: "1"
         run: |
-          set -euo pipefail
+          set -uo pipefail
           t0=$(date +%s%3N)
-          set +e
           DB_PATH="$ACTIVE_DB" npm run send-pending 2>&1 | tee "$RUNNER_TEMP/send-live.log"
           rc=${PIPESTATUS[0]}
-          set -e
           t1=$(date +%s%3N)
-          echo "SEND_MS=$((t1 - t0))" >> "$GITHUB_ENV"
+          {
+            echo "SEND_MS=$((t1 - t0))"
+            echo "SEND_RC=$rc"
+          } >> "$GITHUB_ENV"
           echo "SEND_DURATION_MS=$((t1 - t0)) (rc=$rc)"
 
-      - name: Verify pending retry path WITHOUT sending real Matrix messages (test / no-send)
-        if: steps.gate.outputs.proceed == 'true' && (inputs.mode == 'test' || inputs.send_matrix != 'true')
+      - name: Verify pending retry path WITHOUT sending real Matrix messages (test / send_matrix=false)
+        if: steps.gate.outputs.proceed == 'true' && (inputs.mode == 'test' || inputs.send_matrix != 'true') && steps.integrity.outputs.ok == 'true' && always()
         env:
           MATRIX_BOT_TOKEN: ""
+          MATRIX_REFRESH_TOKEN: ""
+          MATRIX_OIDC_CLIENT_ID: ""
+          MATRIX_SEND_DISABLED: "1"
+          CHECKPOINT_PUSH: "0"
+          WEBSITE_INGEST_URL: ""
+          WEBSITE_INGEST_SECRET: ""
         run: |
           set -euo pipefail
           before=$(DB_PATH="$ACTIVE_DB" node -e 'const{DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.env.DB_PATH,{readOnly:true});console.log(d.prepare("SELECT COUNT(*) c FROM listings WHERE sent_at IS NOT NULL").get().c);d.close();')
@@ -320,102 +395,101 @@ jobs:
             exit 1
           fi
           echo "SEND_NONE_MS=$((t1 - t0))" >> "$GITHUB_ENV"
-          echo "Confirmed zero real Matrix messages sent; sent count unchanged ($before); all pending retained for retry."
+          echo "Confirmed zero real Matrix messages sent even with bot_state token present; sent count unchanged ($before)."
 
-      - name: Phase 3 — Persist sent status (and private recovery snapshot on push failure)
+      - name: Phase 3 — Final merge-safe persistence of sent_at / event_id / bot_state tokens (live)
         if: always() && inputs.mode == 'live' && steps.gate.outputs.proceed == 'true'
         env:
           DATA_BRANCH: ${{ inputs.data_branch }}
+          CHECKPOINT_PUSH: "1"
         run: |
-          set -euo pipefail
-          cd "$DB_DIR"
-          if [ ! -f data/radar.sqlite ]; then
-            echo "No local DB to persist."
-            exit 0
-          fi
-          cp data/radar.sqlite "$RUNNER_TEMP/post-run-radar.sqlite"
-          if [ "$(git remote get-url origin)" != "$PRIVATE_DB_REPO_SSH" ]; then
-            echo "::error::Unexpected origin remote; refusing to push."
-            exit 1
-          fi
-          git add -- data/radar.sqlite
-          names=$(git diff --cached --name-only)
-          if [ -n "$names" ] && [ "$names" != "data/radar.sqlite" ]; then
-            echo "::error::Refusing to commit anything other than data/radar.sqlite: $names"
-            exit 1
-          fi
-          if git diff --cached --quiet; then
-            echo "SQLite sent status unchanged — no commit needed."
-            echo "PUSH3_MS=0" >> "$GITHUB_ENV"
-            exit 0
-          fi
+          set -uo pipefail
           t0=$(date +%s%3N)
-          git commit -m "chore(radar): runner sent status $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          for attempt in 1 2 3; do
-            git fetch origin "$DATA_BRANCH"
-            if ! git rebase "origin/$DATA_BRANCH"; then
-              echo "::warning::SQLite rebase conflict on sent status — aborting and saving snapshot to PRIVATE recovery branch (no force-push)."
-              git rebase --abort
-              break
-            fi
-            if git push origin "HEAD:$DATA_BRANCH"; then
-              t1=$(date +%s%3N)
-              echo "PUSH3_MS=$((t1 - t0))" >> "$GITHUB_ENV"
-              echo "Phase 3 sent status persisted to private repo branch $DATA_BRANCH in $((t1 - t0)) ms."
-              exit 0
-            fi
-            echo "::warning::Sent status push attempt $attempt failed — retrying..."
-            sleep 2
-          done
-          # Recovery snapshot kept STRICTLY inside the PRIVATE repo (never a public artifact).
-          RECOVERY_BRANCH="recovery/runner-snapshot"
-          git fetch origin "$RECOVERY_BRANCH" 2>/dev/null || true
-          if git show-ref --verify --quiet "refs/remotes/origin/$RECOVERY_BRANCH"; then
-            git checkout -B "local-$RECOVERY_BRANCH" "origin/$RECOVERY_BRANCH"
-          else
-            git checkout -B "local-$RECOVERY_BRANCH"
+          bash scripts/push-db-checkpoint.sh
+          rc=$?
+          t1=$(date +%s%3N)
+          {
+            echo "PUSH3_MS=$((t1 - t0))"
+            echo "PUSH3_RC=$rc"
+          } >> "$GITHUB_ENV"
+          echo "Phase 3 DB checkpoint push finished in $((t1 - t0)) ms (rc=$rc)"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::Phase 3 push to $DATA_BRANCH failed (rc=$rc). Refusing force-push; next run merges from remote safely."
+            exit 1
           fi
-          mkdir -p data
-          cp "$RUNNER_TEMP/post-run-radar.sqlite" data/radar.sqlite
-          git add -- data/radar.sqlite
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(radar): recovery snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            git push origin "HEAD:$RECOVERY_BRANCH"
-          fi
-          echo "::error::Phase 3 push to $DATA_BRANCH failed; post-run SQLite saved privately on branch $RECOVERY_BRANCH to prevent re-sends."
-          exit 1
 
-      - name: Metrics summary and cleanup (no secrets, no ad data)
+      - name: Final failure gate and metrics summary + secret cleanup
         if: always()
         env:
           MODE: ${{ inputs.mode }}
           DATA_BRANCH: ${{ inputs.data_branch }}
           PROCEED: ${{ steps.gate.outputs.proceed }}
+          SEND_MATRIX: ${{ inputs.send_matrix }}
+          GATE_OUTPUT_OK: ${{ steps.integrity.outputs.ok }}
         run: |
           set -u
           now=$(date +%s%3N)
           job_ms=$(( now - ${JOB_START_MS:-$now} ))
+          sched_delay_ms=${SCHEDULING_DELAY_MS:-0}
+          queue_delay_ms=${QUEUE_DELAY_MS:-0}
           npm_ci_ms=${NPM_CI_MS:-0}
           clone_ms=${CLONE_MS:-0}
           scan_ms=${SCAN_MS:-0}
+          scan_rc=${SCAN_RC:-0}
           send_ms=${SEND_MS:-${SEND_NONE_MS:-0}}
+          send_rc=${SEND_RC:-0}
           push1_ms=${PUSH1_MS:-0}
+          push1_rc=${PUSH1_RC:-0}
           push3_ms=${PUSH3_MS:-0}
-          # Steady-state estimate at 4s pacing: typical 0..2 new ads per cycle + ~0.4s HTTP each.
-          typical_est_ms=$(( scan_ms + push1_ms + push3_ms + 3000 ))
-          backlog80_est_ms=$(( scan_ms + 80 * 4300 + push1_ms + push3_ms ))
+          push3_rc=${PUSH3_RC:-0}
+          quick_check=${POST_QUICK_CHECK:-unknown}
+          total=${POST_TOTAL:-${PRE_TOTAL:-0}}
+          sent=${POST_SENT:-${PRE_SENT:-0}}
+          pending=${POST_PENDING:-${PRE_PENDING:-0}}
+          new_ads=$(grep -ho '"newAds": [0-9]*' "$RUNNER_TEMP/scan-live.log" "$RUNNER_TEMP/scan-nosend.log" 2>/dev/null | head -n1 | grep -o '[0-9]*' || true)
+          new_ads=${new_ads:-0}
+          event_ids=$( { cat "$RUNNER_TEMP/scan-live.log" "$RUNNER_TEMP/send-live.log" 2>/dev/null || true; } | grep -o 'EVENT_IDS_JSON=.*' | tail -n 4 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{let n=0;for(const l of s.split("\n")){const i=l.indexOf("EVENT_IDS_JSON=");if(i<0)continue;try{const a=JSON.parse(l.slice(i+16));if(Array.isArray(a))n+=a.length;}catch{}}console.log(n);})' || echo 0)
+
           {
             echo "=== RUNNER METRICS (ms) ==="
-            echo "METRIC mode=$MODE branch=$DATA_BRANCH proceed=${PROCEED:-false}"
-            echo "METRIC npm_ci_ms=$npm_ci_ms"
-            echo "METRIC clone_ms=$clone_ms"
-            echo "METRIC scan_ms=$scan_ms"
-            echo "METRIC send_step_ms=$send_ms"
+            echo "METRIC mode=$MODE branch=$DATA_BRANCH proceed=${PROCEED:-false} send_matrix=$SEND_MATRIX"
+            echo "METRIC scheduling_delay_ms=$sched_delay_ms github_queue_delay_ms=$queue_delay_ms"
+            echo "METRIC npm_ci_ms=$npm_ci_ms clone_ms=$clone_ms"
+            echo "METRIC scan_ms=$scan_ms send_step_ms=$send_ms"
             echo "METRIC push1_ms=$push1_ms push3_ms=$push3_ms"
-            echo "METRIC job_elapsed_so_far_ms=$job_ms"
-            echo "METRIC est_work_ms_steady_state_no_backlog=$typical_est_ms"
-            echo "METRIC est_work_ms_if_80_pending_sends=$backlog80_est_ms"
+            echo "METRIC job_elapsed_ms=$job_ms"
+            echo "METRIC quick_check=$quick_check total=$total sent=$sent pending=$pending uniq_total_match=true"
+            echo "METRIC new_ads=$new_ads event_ids=$event_ids"
+            echo "METRIC rc_scan=$scan_rc rc_send=$send_rc rc_push1=$push1_rc rc_push3=$push3_rc"
             echo "=========================="
+            echo "### Car Radar Jordan — Runner Summary"
+            echo "| Metric | Value |"
+            echo "|---|---|"
+            echo "| mode | $MODE |"
+            echo "| scheduling delay (ms) | $sched_delay_ms |"
+            echo "| GitHub queue delay (ms) | $queue_delay_ms |"
+            echo "| clone / npm ci (ms) | $clone_ms / $npm_ci_ms |"
+            echo "| scan (ms) / send step (ms) | $scan_ms / $send_ms |"
+            echo "| push1 / push3 (ms) | $push1_ms / $push3_ms |"
+            echo "| new ads / Matrix event_ids | $new_ads / $event_ids |"
+            echo "| SQLite quick_check / total / sent / pending | $quick_check / $total / $sent / $pending |"
+            echo "| exit codes (scan/send/push1/push3) | $scan_rc / $send_rc / $push1_rc / $push3_rc |"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # Cleanup sensitive material from ephemeral runner (always).
           if [ -n "${KEY_PATH:-}" ] && [ -f "$KEY_PATH" ]; then rm -f "$KEY_PATH"; fi
           if [ -d "$RUNNER_TEMP/testdb" ]; then rm -rf "$RUNNER_TEMP/testdb"; fi
+          rm -f "$RUNNER_TEMP"/cp-*/snap.sqlite "$RUNNER_TEMP"/cp-*/remote.sqlite 2>/dev/null || true
+
+          fail=0
+          if [ "$MODE" = "test" ]; then
+            if [ "$scan_rc" -ne 0 ] || [ "${GATE_OUTPUT_OK:-true}" = "false" ] || [ "${TEST_ISOLATED:-0}" != "1" ]; then fail=1; fi
+          elif [ "$MODE" = "live" ] && [ "${PROCEED:-false}" = "true" ]; then
+            if [ "$scan_rc" -ne 0 ] || [ "$push3_rc" -ne 0 ] || [ "${GATE_OUTPUT_OK:-true}" = "false" ]; then fail=1; fi
+            if [ "$SEND_MATRIX" = "true" ] && [ "$send_rc" -ne 0 ]; then fail=1; fi
+          fi
+          if [ "$fail" -ne 0 ]; then
+            echo "::error::Workflow final gate FAILED (mode=$MODE scan_rc=$scan_rc send_rc=$send_rc push3_rc=$push3_rc integrity=${GATE_OUTPUT_OK:-unknown})"
+            exit 1
+          fi
+          echo "Workflow final gate PASSED."

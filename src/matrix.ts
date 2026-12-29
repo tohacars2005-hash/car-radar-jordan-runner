@@ -8,6 +8,17 @@ interface MatrixError {
   retry_after_ms?: number;
 }
 
+export type MatrixSendKind = 'auth' | 'rate_limited' | 'transient' | 'permanent' | 'invalid_input';
+
+export interface MatrixSendResult {
+  ok: boolean;
+  eventId?: string;
+  error?: string;
+  errcode?: string;
+  status?: number;
+  kind?: MatrixSendKind;
+}
+
 /** Accepts both classic `!id:server` and modern opaque `!id` room IDs. */
 export function isValidRoomId(value: string): boolean {
   return /^![A-Za-z0-9._~=-]{10,255}(?::[A-Za-z0-9.-]+(?::\d+)?)?$/.test(value);
@@ -46,6 +57,7 @@ async function paceSends(): Promise<void> {
   lastSendAt = Date.now();
 }
 
+/** DB bot_state ALWAYS wins over env secret (MAS rotates refresh tokens on every use). */
 export function getMatrixRefreshConfig(db?: RadarDatabase): { refreshToken?: string; clientId?: string; tokenEndpoint?: string } {
   const refreshToken = db?.getState('matrix_refresh_token') || process.env.MATRIX_REFRESH_TOKEN || undefined;
   const clientId = db?.getState('matrix_oidc_client_id') || process.env.MATRIX_OIDC_CLIENT_ID || undefined;
@@ -53,9 +65,12 @@ export function getMatrixRefreshConfig(db?: RadarDatabase): { refreshToken?: str
   return { refreshToken: refreshToken || undefined, clientId: clientId || undefined, tokenEndpoint };
 }
 
-export async function refreshMatrixAccessToken(config: AppConfig, db?: RadarDatabase): Promise<{ accessToken?: string; error?: string }> {
+export async function refreshMatrixAccessToken(
+  config: AppConfig,
+  db?: RadarDatabase
+): Promise<{ accessToken?: string; error?: string; status?: number; oauthError?: string }> {
   const { refreshToken, clientId, tokenEndpoint } = getMatrixRefreshConfig(db);
-  if (!refreshToken || !clientId || !tokenEndpoint) return { error: 'لا يوجد refresh token صالح مضبوط' };
+  if (!refreshToken || !clientId || !tokenEndpoint) return { error: 'لا يوجد refresh token صالح مضبوط', status: 0, oauthError: 'missing_refresh_token' };
   try {
     const body = new URLSearchParams({ grant_type: 'refresh_token', client_id: clientId, refresh_token: refreshToken });
     const res = await fetchWithTimeout(tokenEndpoint, {
@@ -68,7 +83,11 @@ export async function refreshMatrixAccessToken(config: AppConfig, db?: RadarData
     });
     const data = await readJson<any>(res, 15000).catch(() => ({}));
     if (!res.ok || !data?.access_token) {
-      return { error: `فشل تحديث توكن Matrix (HTTP ${res.status})` };
+      return {
+        error: `فشل تحديث توكن Matrix (HTTP ${res.status}${data?.error ? ` ${String(data.error)}` : ''})`,
+        status: res.status,
+        oauthError: data?.error ? String(data.error) : undefined
+      };
     }
     const nextToken = String(data.access_token);
     const nextRefresh = data.refresh_token ? String(data.refresh_token) : refreshToken;
@@ -79,19 +98,20 @@ export async function refreshMatrixAccessToken(config: AppConfig, db?: RadarData
       db.setState('matrix_token_endpoint', tokenEndpoint);
       if (data.expires_in) db.setState('matrix_access_expires_at', String(Date.now() + Number(data.expires_in) * 1000));
     }
-    return { accessToken: nextToken };
+    return { accessToken: nextToken, status: res.status };
   } catch (error) {
-    return { error: error instanceof Error ? error.message : String(error) };
+    const msg = error instanceof Error ? error.message : String(error);
+    return { error: redact(msg, refreshToken), status: 0 };
   }
 }
 
 async function matrixRequest<T>(
   config: AppConfig,
   path: string,
-  init: { method?: 'GET' | 'POST' | 'PUT'; body?: unknown } = {}
+  init: { method?: 'GET' | 'POST' | 'PUT'; body?: unknown; timeoutMs?: number } = {}
 ): Promise<{ status: number; data: T; error?: string; errcode?: string; retryAfterMs?: number }> {
   if (!config.botToken) {
-    return { status: 0, data: undefined as T, error: 'MATRIX_BOT_TOKEN غير مضبوط — ضع توكن حساب @naser.toha:matrix.org في .env / Secrets' };
+    return { status: 0, data: undefined as T, error: 'MATRIX_BOT_TOKEN غير مضبوط' };
   }
   const headers: Record<string, string> = {
     Authorization: `Bearer ${config.botToken}`,
@@ -99,15 +119,27 @@ async function matrixRequest<T>(
   };
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
 
-  const response = await fetchWithTimeout(`${config.homeserver}${path}`, {
-    method: init.method ?? 'GET',
-    headers,
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-    timeoutMs: 15000,
-    retries: 1,
-    noRetryStatuses: [400, 401, 403, 404, 429]
-  });
-  const text = await response.text();
+  let response: Response;
+  try {
+    response = await fetchWithTimeout(`${config.homeserver}${path}`, {
+      method: init.method ?? 'GET',
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      timeoutMs: init.timeoutMs ?? 15000,
+      retries: 1,
+      noRetryStatuses: [400, 401, 403, 404, 429]
+    });
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return { status: 0, data: undefined as T, error: redact(msg, config.botToken) };
+  }
+
+  let text = '';
+  try {
+    text = await response.text();
+  } catch (error) {
+    return { status: response.status, data: undefined as T, error: redact(error instanceof Error ? error.message : String(error), config.botToken) };
+  }
   let data: T & MatrixError;
   try {
     data = JSON.parse(text) as T & MatrixError;
@@ -122,9 +154,9 @@ async function matrixRequest<T>(
     return {
       status: response.status,
       data,
-      errcode: data.errcode,
-      retryAfterMs: data.retry_after_ms,
-      error: redact(`Matrix HTTP ${response.status} ${data.errcode ?? ''}: ${data.error ?? ''}`.trim(), config.botToken)
+      errcode: data?.errcode,
+      retryAfterMs: data?.retry_after_ms,
+      error: redact(`Matrix HTTP ${response.status} ${data?.errcode ?? ''}: ${data?.error ?? ''}`.trim(), config.botToken)
     };
   }
   return { status: response.status, data };
@@ -183,18 +215,23 @@ export async function joinRoom(config: AppConfig): Promise<{ joined: boolean; ro
 
 /**
  * Sends a plain text message (no images, no media).
- * Spaces consecutive sends and honors `retry_after_ms` from M_LIMIT_EXCEEDED
- * (same transaction ID on retry keeps Matrix idempotency, never double-sends).
+ * - `txnId` (when provided) is stable per listing so retries after crash/timeout/429 are idempotent in Matrix.
+ * - Never marks ok=true without a non-empty `event_id`.
+ * - Does NOT query the timeline here (verification is a separate explicit function).
  */
 export async function sendTextMessage(
   config: AppConfig,
-  body: string
-): Promise<{ ok: boolean; eventId?: string; error?: string; errcode?: string }> {
+  body: string,
+  txnId?: string
+): Promise<MatrixSendResult> {
   if (!isValidRoomId(config.roomId) && !isValidRoomAlias(config.roomId)) {
-    return { ok: false, error: 'معرّف الغرفة غير صالح — تحقق من MATRIX_ROOM_ID' };
+    return { ok: false, error: 'معرّف الغرفة غير صالح — تحقق من MATRIX_ROOM_ID', kind: 'invalid_input' };
   }
-  const txnId = `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
-  const path = `/_matrix/client/v3/rooms/${encodeURIComponent(config.roomId)}/send/m.room.message/${txnId}`;
+  const effectiveTxn = txnId && txnId.trim()
+    ? encodeURIComponent(txnId.trim())
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+  const path = `/_matrix/client/v3/rooms/${encodeURIComponent(config.roomId)}/send/m.room.message/${effectiveTxn}`;
+
   for (let attempt = 0; attempt <= 3; attempt++) {
     await paceSends();
     const res = await matrixRequest<{ event_id?: string }>(config, path, {
@@ -202,15 +239,59 @@ export async function sendTextMessage(
       body: { msgtype: 'm.text', body }
     });
     if (res.status === 429 || res.errcode === 'M_LIMIT_EXCEEDED') {
-      if (attempt === 3) return { ok: false, error: res.error, errcode: res.errcode };
+      if (attempt === 3) return { ok: false, error: res.error, errcode: res.errcode, status: res.status, kind: 'rate_limited' };
       const wait = Math.min(30000, Math.max(1000, Number(res.retryAfterMs) || 5000));
       await sleep(wait);
       continue;
     }
-    if (res.error) return { ok: false, error: res.error, errcode: res.errcode };
-    return { ok: true, eventId: res.data?.event_id };
+    if (res.error) {
+      let kind: MatrixSendKind = 'transient';
+      if (!config.botToken || res.status === 401 || res.errcode === 'M_UNKNOWN_TOKEN' || res.errcode === 'M_MISSING_TOKEN') {
+        kind = 'auth';
+      } else if (res.status === 403 || res.errcode === 'M_FORBIDDEN') {
+        kind = 'permanent';
+      } else if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+        kind = res.errcode === 'M_UNKNOWN' ? 'transient' : 'invalid_input';
+      }
+      return { ok: false, error: res.error, errcode: res.errcode, status: res.status, kind };
+    }
+    const eventId = res.data?.event_id;
+    if (typeof eventId === 'string' && eventId.trim()) {
+      return { ok: true, eventId, status: res.status };
+    }
+    return { ok: false, error: 'Matrix HTTP 200 بدون event_id صالح — لم يُعتبر مرسلاً', status: res.status, kind: 'transient' };
   }
-  return { ok: false, error: 'Matrix حدّ المعدل: تعذّر الإرسال بعد إعادة المحاولة' };
+  return { ok: false, error: 'Matrix حدّ المعدل: تعذّر الإرسال بعد إعادة المحاولة', kind: 'rate_limited', status: 429 };
+}
+
+/**
+ * Level B delivery verification: checks the event actually exists in the target room timeline
+ * and matches expected content/URL. Never called inside sendTextMessage.
+ */
+export async function verifyEventInRoom(
+  config: AppConfig,
+  eventId: string,
+  expectedBody?: string,
+  expectedUrl?: string
+): Promise<{ verified: boolean; status?: number; error?: string }> {
+  if (!eventId || !eventId.trim()) return { verified: false, error: 'empty event_id' };
+  const res = await matrixRequest<{ event_id?: string; type?: string; content?: { body?: unknown } }>(
+    config,
+    `/_matrix/client/v3/rooms/${encodeURIComponent(config.roomId)}/event/${encodeURIComponent(eventId)}`,
+    { timeoutMs: 10000 }
+  );
+  if (res.error) return { verified: false, status: res.status, error: res.error };
+  const ev = res.data;
+  const body = ev?.content?.body;
+  const bodyOk =
+    typeof body === 'string' &&
+    (expectedBody !== undefined
+      ? body === expectedBody
+      : expectedUrl
+        ? body.includes(expectedUrl)
+        : true);
+  const verified = Boolean(ev && ev.type === 'm.room.message' && bodyOk && (ev.event_id === undefined || ev.event_id === eventId));
+  return { verified, status: res.status, error: verified ? undefined : 'event missing or content mismatch' };
 }
 
 export function buildTestMessage(config: AppConfig): string {

@@ -1,6 +1,6 @@
 import type { AppConfig } from './config.js';
 import type { RadarDatabase } from './db.js';
-import { runScan } from './scanner.js';
+import { runScan, type ScanOptions } from './scanner.js';
 
 /** Interval scheduler with overlap protection; suitable for 24/7 free VMs. */
 export class ScanScheduler {
@@ -10,7 +10,8 @@ export class ScanScheduler {
 
   constructor(
     private readonly config: AppConfig,
-    private readonly db: RadarDatabase
+    private readonly db: RadarDatabase,
+    private readonly hooks: Partial<ScanOptions> = {}
   ) {}
 
   async start(): Promise<void> {
@@ -34,7 +35,7 @@ export class ScanScheduler {
     if (this.running || this.stopped) return;
     this.running = true;
     try {
-      const report = await runScan(this.config, this.db);
+      const report = await runScan(this.config, this.db, { ...this.hooks });
       console.log(
         `[scan] ${report.summary.startedAt} raw=${report.summary.rawFetched} ` +
           `matched=${report.summary.matched} new=${report.summary.newAds} ` +

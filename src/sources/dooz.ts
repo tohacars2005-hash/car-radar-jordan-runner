@@ -1,4 +1,4 @@
-﻿import { fetchWithTimeout, parseNumeric, parseYear, readJson } from '../http.js';
+﻿import { fetchWithTimeout, normalizeDigits, parseNumeric, readJson } from '../http.js';
 import type { RawListing, SourceFetchResult, TargetModel } from '../types.js';
 
 const ENDPOINT = 'https://api.dooz.com/api/Post/SearchAds';
@@ -17,7 +17,7 @@ function firstString(...values: unknown[]): string {
   return '';
 }
 
-interface DoozAd {
+export interface DoozAd {
   PostID?: number | string;
   PostSlugAr?: string;
   PostSlug?: string;
@@ -42,6 +42,12 @@ interface DoozResponse {
   AdsCount?: number;
 }
 
+/**
+ * Parses Dooz SearchAds cards.
+ * - Missing/0 ModelYearCode => year: 0 (unknown year allowed).
+ * - Raw out-of-range years (<2015 or >2027, e.g. 1979/2010/2028) rejected HERE in parser only.
+ * - Price 0 JOD allowed; hidden price (priceJod null) and non-JOD currency rejected.
+ */
 export function parseAds(ads: DoozAd[]): RawListing[] {
   const out: RawListing[] = [];
   const seen = new Set<string>();
@@ -51,27 +57,33 @@ export function parseAds(ads: DoozAd[]): RawListing[] {
     if (!externalId || seen.has(externalId)) continue;
     seen.add(externalId);
 
-    const title = firstString(ad.VehicleFullName, ad.VehicleFullArabicName);
     const make = firstString(ad.CarMake, ad.CarMakeArabic);
     const model = firstString(ad.CarModel, ad.CarModelArabic);
     const trim = firstString(ad.TrimName, ad.TrimArabicName) || undefined;
+    const title = firstString(ad.VehicleFullName, ad.VehicleFullArabicName) || [make, model, trim].filter(Boolean).join(' ');
     if (!title || !make) continue;
 
-    const year = parseYear(ad.ModelYearCode);
-    if (year <= 0) continue;
+    const rawDigits = normalizeDigits(String(ad.ModelYearCode ?? ''));
+    const m = rawDigits.match(/(?:19|20)\d{2}/);
+    if (m) {
+      const rawYear = Number(m[0]);
+      if (rawYear < 2015 || rawYear > 2027) continue;
+    }
+    const year = m ? Number(m[0]) : 0;
 
-    // Jordan-only, JOD-only, hidden prices are excluded (cannot verify the range).
-    if (ad.Currency && ad.Currency.toUpperCase() !== 'JD') continue;
+    // Jordan-only, JOD-only, hidden prices are excluded (cannot verify the price range).
+    if (ad.Currency && !/^(JD|JOD)$/i.test(String(ad.Currency))) continue;
     if (ad.IsPriceHidden === true) continue;
     const priceJod = parseNumeric(ad.Price);
-    if (priceJod === null || priceJod <= 0) continue;
+    if (priceJod === null || priceJod < 0 || priceJod > 100_000) continue;
 
-    const slug = firstString(ad.PostSlugAr, ad.PostSlug);
-    const url = slug
-      ? `${LIST_BASE}${encodeURI(slug)}`
+    const displaySlug = firstString(ad.PostSlugAr, ad.PostSlug);
+    const apiSlug = firstString(ad.PostSlug, ad.PostSlugAr);
+    const url = displaySlug
+      ? `${LIST_BASE}${encodeURI(displaySlug)}`
       : `https://dooz.com/ar/search/${encodeURIComponent(externalId)}`;
 
-    const structured = [make, model, trim, String(year)].filter(Boolean).join(' ');
+    const structured = [make, model, trim, year > 0 ? String(year) : ''].filter(Boolean).join(' ');
     out.push({
       source: 'dooz',
       externalId,
@@ -86,7 +98,7 @@ export function parseAds(ads: DoozAd[]): RawListing[] {
       city: firstString(ad.CityArabicName, ad.CityName) || undefined,
       identity: `${title} ${structured}`,
       structured,
-      sourceSlug: slug || undefined
+      sourceSlug: apiSlug || undefined
     });
   }
   return out;
@@ -125,18 +137,19 @@ export async function fetchDoozCreatedOnMs(sourceSlug: string, timeoutMs: number
       },
       body: JSON.stringify({ PostSlug: sourceSlug, BasePostSlug: sourceSlug, AdNavigationIndex: 1, ViewerID: 0 })
     });
-    if (!response.ok) return null;
+    if (!response.ok || response.status === 202) return null;
     const j = await readJson<any>(response, timeoutMs);
     const data = j?.data || j?.Data || j;
-    const statusId = data?.StatusID ?? data?.StatusId ?? data?.statusId;
+    if (!data || typeof data !== 'object' || Object.keys(data).length === 0) return null;
+    const statusId = data.StatusID ?? data.StatusId ?? data.statusId;
     if (statusId !== undefined && statusId !== null && Number(statusId) !== 16) return null;
-    return parseDoozCreatedOnMs(data?.CreatedOn ?? data?.createdOn);
+    return parseDoozCreatedOnMs(data.CreatedOn ?? data.createdOn);
   } catch {
     return null;
   }
 }
 
-/** Fetches real targeted Dooz Jordan search results for one exact model. */
+/** Fetches real targeted Dooz search results for one exact model (client-side year/price validation). */
 export async function fetchDoozModel(
   model: TargetModel,
   maxPages: number,
@@ -145,10 +158,12 @@ export async function fetchDoozModel(
   const started = Date.now();
   const listings: RawListing[] = [];
   const seen = new Set<string>();
+  const rawIdsSeen = new Set<string>();
   let statusCode: number | undefined;
+  let lastFailingStatus: number | undefined;
   let lastError: string | undefined;
-  let pagesFetched = 0;
   let httpPagesOk = 0;
+  const errors: string[] = [];
 
   for (let page = 1; page <= maxPages; page++) {
     if (page > 1) await sleep(120);
@@ -159,7 +174,8 @@ export async function fetchDoozModel(
       IsCustomPage: true,
       IsMetaRequired: false,
       SortBy: 'Date: Newest',
-      MinYear: 2015,
+      // MinYear 0 so server never hides unknown-year ads; strict year bounds enforced in parseAds.
+      MinYear: 0,
       MaxYear: 2027,
       MinPrice: 0,
       MaxPrice: 100000,
@@ -167,12 +183,13 @@ export async function fetchDoozModel(
       FilterModels: model.dooz.modelIds.join(',')
     };
 
-    let data: DoozResponse;
+    let data: DoozResponse & { AdsCount?: number };
     try {
       const response = await fetchWithTimeout(ENDPOINT, {
         method: 'POST',
         timeoutMs,
         retries: 2,
+        noRetryStatuses: [400, 401, 403, 404, 429, 202],
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json, text/plain, */*',
@@ -182,52 +199,69 @@ export async function fetchDoozModel(
         body: JSON.stringify(body)
       });
       statusCode = response.status;
-      if (response.status === 403 || response.status === 429) {
-        lastError = `حجب/تقييد Dooz (HTTP ${response.status}) — لم يتم تجاوز الحماية`;
+      lastFailingStatus = response.status;
+      if (response.status === 202 || response.status === 401 || response.status === 403 || response.status === 429) {
+        lastError = `حجب/تقييد/تحدّي Dooz (HTTP ${response.status}) — لم يتم تجاوز الحماية`;
+        errors.push(`صفحة ${page}: ${lastError}`);
         break;
       }
       if (!response.ok) {
         lastError = `استجابة Dooz غير ناجحة (HTTP ${response.status})`;
+        errors.push(`صفحة ${page}: ${lastError}`);
         break;
       }
-      data = await readJson<DoozResponse>(response, timeoutMs);
+      const parsed = await readJson<any>(response, timeoutMs);
+      const root = parsed as Record<string, unknown>;
+      const unwrapped =
+        root && typeof root === 'object' && root.data && typeof root.data === 'object' && Array.isArray((root.data as any).ads)
+          ? (root.data as DoozResponse)
+          : root && typeof root === 'object' && (root as any).Data && typeof (root as any).Data === 'object' && Array.isArray((root as any).Data.ads)
+            ? ((root as any).Data as DoozResponse)
+            : (root as unknown as DoozResponse);
+
+      if (!unwrapped || typeof unwrapped !== 'object' || !Array.isArray(unwrapped.ads)) {
+        lastError = 'استجابة Dooz HTTP 200 غير صالحة (غياب مصفوفة ads) — لم تُحتسب نجاحاً';
+        errors.push(`صفحة ${page}: ${lastError}`);
+        lastFailingStatus = 200;
+        break;
+      }
+      data = unwrapped;
       httpPagesOk++;
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
+      errors.push(`صفحة ${page}: ${lastError}`);
       break;
     }
 
-    const ads = Array.isArray(data.ads) ? data.ads : [];
+    const ads = data.ads!;
+    const pageRawIds = ads.map(ad => firstString((ad as any).PostID)).filter(Boolean);
+    const newRawCount = pageRawIds.filter(id => !rawIdsSeen.has(id)).length;
+    for (const id of pageRawIds) rawIdsSeen.add(id);
+
     const pageListings = parseAds(ads);
-    const rawSeen = new Set<string>();
-    let added = 0;
-    for (const ad of ads) {
-      const ext = firstString((ad as any).PostID);
-      if (ext) rawSeen.add(ext);
-    }
     for (const item of pageListings) {
       if (seen.has(item.externalId)) continue;
       seen.add(item.externalId);
       listings.push(item);
-      added++;
     }
-    if (ads.length > 0) pagesFetched++;
-    const total = typeof data.AdsCount === 'number' ? data.AdsCount : Infinity;
-    // Stop when no raw ads, or we've seen all, or page gave nothing usable and also no new raw IDs.
-    if (ads.length === 0 || rawSeen.size === 0 || seen.size >= total) break;
-    // if raw ads exist but none added (all hidden price / filtered) keep going to next page to maximize recall
+
+    // Pagination stops ONLY on empty raw page, page with no NEW raw IDs, or maxPages —
+    // never on filtered/seen parsed count and never on a potentially stale server AdsCount hint.
+    if (ads.length === 0 || newRawCount === 0 || page >= maxPages) break;
   }
 
-  // Healthy if we got at least one valid HTTP page response from Dooz (even if priced listings were hidden).
   const success = httpPagesOk > 0;
   return {
     source: 'dooz',
     modelKey: model.key,
     success,
     listings,
-    statusCode,
-    error: success ? undefined : (lastError || 'لم يتم استخراج إعلانات صالحة (ID/عنوان/سنة/سعر دينار) من Dooz'),
+    statusCode: success ? 200 : (lastFailingStatus ?? statusCode),
+    error: success ? undefined : (lastError || 'لم يتم استخراج صفحات صالحة من Dooz'),
     durationMs: Date.now() - started,
-    pagesFetched
+    pagesFetched: httpPagesOk,
+    httpPagesOk,
+    rawCards: rawIdsSeen.size,
+    partialErrors: success && errors.length > 0 ? errors.slice(0, 10) : undefined
   };
 }

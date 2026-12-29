@@ -20,7 +20,17 @@ function isRetryable(status: number): boolean {
   return status === 408 || status === 425 || status >= 500;
 }
 
-/** Fetch with bounded per-attempt timeout and conservative retries. */
+function retryAfterMs(response: Response, capMs = 30_000): number | null {
+  const raw = response.headers.get('retry-after');
+  if (!raw) return null;
+  const secs = Number(raw.trim());
+  if (Number.isFinite(secs) && secs >= 0) return Math.min(capMs, secs * 1000);
+  const when = Date.parse(raw);
+  if (Number.isFinite(when)) return Math.min(capMs, Math.max(0, when - Date.now()));
+  return null;
+}
+
+/** Fetch with bounded per-attempt timeout and conservative exponential backoff retries. */
 export async function fetchWithTimeout(url: string, options: RequestOptions = {}): Promise<Response> {
   const {
     method = 'GET',
@@ -36,6 +46,7 @@ export async function fetchWithTimeout(url: string, options: RequestOptions = {}
   for (let attempt = 0; attempt <= retries; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let retryAfter: number | null = null;
     try {
       const response = await fetch(url, {
         method,
@@ -46,6 +57,7 @@ export async function fetchWithTimeout(url: string, options: RequestOptions = {}
       if (noRetryStatuses.includes(response.status) || !isRetryable(response.status) || attempt === retries) {
         return response;
       }
+      retryAfter = retryAfterMs(response);
       // Drain body so the socket can be reused.
       await response.arrayBuffer().catch(() => undefined);
       lastError = new Error(`HTTP ${response.status}`);
@@ -55,7 +67,8 @@ export async function fetchWithTimeout(url: string, options: RequestOptions = {}
     } finally {
       clearTimeout(timer);
     }
-    await sleep(backoffMs * (attempt + 1));
+    const expBackoff = Math.min(15_000, backoffMs * 2 ** attempt);
+    await sleep(retryAfter !== null ? Math.max(expBackoff, retryAfter) : expBackoff);
   }
   throw lastError instanceof Error ? lastError : new Error('فشل الاتصال بالمصدر');
 }

@@ -17,13 +17,13 @@ export interface RawListing {
   /** Structured attributes only (no free-form title), when available. */
   structured: string;
   discoveredAt?: string;
-  /** OpenSooq listing-vas tags (e.g. ["pvu-30d"]). */
+  /** OpenSooq listing-vas attribute (e.g. "reposted" / "posted"). */
   listingVas?: string;
-  /** OpenSooq visible time text (e.g. "قبل ساعتين"). */
+  /** OpenSooq visible time text (e.g. "قبل ساعتين", "أمس", "27-12-2026"). */
   timeText?: string;
   /** OpenSooq JSON-LD priceValidUntil (ISO date). */
   priceValidUntil?: string;
-  /** Dooz PostSlugAr/PostSlug for GetPublicPost. */
+  /** Dooz PostSlug for GetPublicPost. */
   sourceSlug?: string;
 }
 
@@ -67,6 +67,12 @@ export interface SourceFetchResult {
   error?: string;
   durationMs: number;
   pagesFetched: number;
+  /** Raw cards/posts seen across fetched pages (before parse/filter drops). */
+  rawCards?: number;
+  /** Valid HTTP 200 pages accepted (malformed/challenge pages excluded). */
+  httpPagesOk?: number;
+  /** Non-fatal partial page/query errors encountered during a healthy fetch. */
+  partialErrors?: string[];
 }
 
 export interface ScanRunSummary {
