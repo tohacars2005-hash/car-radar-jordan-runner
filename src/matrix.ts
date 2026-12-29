@@ -1,4 +1,5 @@
-﻿import { fetchWithTimeout, readJson } from './http.js';
+﻿import { createHash } from 'node:crypto';
+import { fetchWithTimeout, readJson } from './http.js';
 import type { AppConfig } from './config.js';
 import type { RadarDatabase } from './db.js';
 
@@ -55,6 +56,76 @@ async function paceSends(): Promise<void> {
   const wait = lastSendAt + interval - Date.now();
   if (wait > 0) await sleep(wait);
   lastSendAt = Date.now();
+}
+
+export interface EnvTokenSeed {
+  MATRIX_BOT_TOKEN?: string;
+  MATRIX_REFRESH_TOKEN?: string;
+  MATRIX_OIDC_CLIENT_ID?: string;
+  MATRIX_TOKEN_ENDPOINT?: string;
+  MATRIX_SEND_DISABLED?: string;
+}
+
+/**
+ * Single-rotator seeding with explicit secret-rotation support:
+ * - Unchanged MATRIX_REFRESH_TOKEN secret NEVER overwrites a rotated bot_state refresh token
+ *   (matched via non-reversible SHA-256 fingerprint of the env secret, never logged).
+ * - If an operator changes the GitHub MATRIX_REFRESH_TOKEN secret (recovery from revoked/lost
+ *   token family), the new secret re-seeds bot_state once so stale DB credentials never mask it.
+ * - A bot_state access token overrides env MATRIX_BOT_TOKEN only when its expiry is explicitly
+ *   known and still >30s in the future (tokens with unknown expiry never mask a fresh secret).
+ */
+export function seedBotStateTokens(
+  db: RadarDatabase,
+  env: EnvTokenSeed = process.env
+): { botToken: string; refreshReSeeded: boolean } {
+  const setIfChanged = (k: string, v: string): void => {
+    if (db.getState(k) !== v) db.setState(k, v);
+  };
+
+  const envRefresh = (env.MATRIX_REFRESH_TOKEN || '').trim();
+  let refreshReSeeded = false;
+  if (envRefresh) {
+    const fp = createHash('sha256').update(envRefresh).digest('hex').slice(0, 24);
+    const storedFp = db.getState('matrix_refresh_token_env_fp') || '';
+    const dbRt = db.getState('matrix_refresh_token') || '';
+    if (!dbRt || storedFp === fp) {
+      if (!dbRt) {
+        setIfChanged('matrix_refresh_token', envRefresh);
+        setIfChanged('matrix_refresh_token_env_fp', fp);
+      }
+    } else if (!storedFp) {
+      // Legacy pre-fingerprint state: record fingerprint only if env already matches DB token.
+      if (dbRt === envRefresh) setIfChanged('matrix_refresh_token_env_fp', fp);
+    } else {
+      // Operator explicitly rotated the GitHub secret -> re-seed bot_state once.
+      setIfChanged('matrix_refresh_token', envRefresh);
+      setIfChanged('matrix_refresh_token_env_fp', fp);
+      refreshReSeeded = true;
+    }
+  }
+  if (env.MATRIX_OIDC_CLIENT_ID && !db.getState('matrix_oidc_client_id')) {
+    setIfChanged('matrix_oidc_client_id', env.MATRIX_OIDC_CLIENT_ID);
+  }
+  if (!db.getState('matrix_oidc_client_id')) {
+    setIfChanged('matrix_oidc_client_id', '01MB0DE8G1RPZW28TAY7D0KVV7');
+  }
+  if (!db.getState('matrix_token_endpoint')) {
+    setIfChanged('matrix_token_endpoint', env.MATRIX_TOKEN_ENDPOINT || 'https://account.matrix.org/oauth2/token');
+  }
+
+  if (env.MATRIX_SEND_DISABLED === '1') return { botToken: '', refreshReSeeded };
+
+  const envAccess = (env.MATRIX_BOT_TOKEN || '').trim();
+  if (refreshReSeeded && envAccess) return { botToken: envAccess, refreshReSeeded };
+
+  const savedAccess = db.getState('matrix_access_token') || '';
+  const exp = Number(db.getState('matrix_access_expires_at') || '0');
+  if (savedAccess && Number.isFinite(exp) && exp > Date.now() + 30_000) {
+    return { botToken: savedAccess, refreshReSeeded };
+  }
+  if (envAccess) return { botToken: envAccess, refreshReSeeded };
+  return { botToken: savedAccess, refreshReSeeded };
 }
 
 /** DB bot_state ALWAYS wins over env secret (MAS rotates refresh tokens on every use). */

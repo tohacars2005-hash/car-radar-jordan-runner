@@ -6,7 +6,7 @@ import { getConfig, loadDotEnv, TARGET_MODELS } from './config.js';
 import { RadarDatabase } from './db.js';
 import { fetchWithTimeout } from './http.js';
 import { classifyListing, formatMatrixMessage, toMatchedListing } from './matching.js';
-import { buildTestMessage, inspectRoom, isValidRoomAlias, isValidRoomId, joinRoom, sendTextMessage, whoami } from './matrix.js';
+import { buildTestMessage, inspectRoom, isValidRoomAlias, isValidRoomId, joinRoom, seedBotStateTokens, sendTextMessage, whoami } from './matrix.js';
 import { runScan, sendDiagnosticTest, sendPendingListings } from './scanner.js';
 import { ScanScheduler } from './scheduler.js';
 import { fetchDoozModel } from './sources/dooz.js';
@@ -27,28 +27,8 @@ const option = (name: string): string | undefined => {
  * Env secrets are used ONLY to seed an empty bot_state, never to overwrite a rotated DB token.
  */
 function seedBotStateFromEnv(db: RadarDatabase): void {
-  if (!db.getState('matrix_refresh_token') && process.env.MATRIX_REFRESH_TOKEN) {
-    db.setState('matrix_refresh_token', process.env.MATRIX_REFRESH_TOKEN);
-  }
-  if (!db.getState('matrix_oidc_client_id')) {
-    db.setState('matrix_oidc_client_id', process.env.MATRIX_OIDC_CLIENT_ID || '01MB0DE8G1RPZW28TAY7D0KVV7');
-  }
-  if (!db.getState('matrix_token_endpoint')) {
-    db.setState('matrix_token_endpoint', process.env.MATRIX_TOKEN_ENDPOINT || 'https://account.matrix.org/oauth2/token');
-  }
-  if (process.env.MATRIX_SEND_DISABLED === '1') {
-    config.botToken = '';
-    return;
-  }
-  const savedAccess = db.getState('matrix_access_token');
-  if (savedAccess) {
-    const exp = Number(db.getState('matrix_access_expires_at') || '0');
-    if (!exp || exp > Date.now() + 30_000) {
-      config.botToken = savedAccess;
-    }
-  } else if (config.botToken) {
-    db.setState('matrix_access_token', config.botToken);
-  }
+  const seeded = seedBotStateTokens(db, process.env);
+  config.botToken = seeded.botToken;
 }
 
 async function printStatus(db: RadarDatabase): Promise<void> {

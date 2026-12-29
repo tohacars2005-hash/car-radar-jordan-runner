@@ -120,6 +120,7 @@ jobs:
           npm run test:unit
 
       - name: "Matrix secret health check (verify mode: whoami + room only, ZERO messages, ZERO DB, ZERO refresh)"
+        id: verify
         if: inputs.mode == 'verify'
         env:
           MATRIX_BOT_TOKEN: ${{ secrets.MATRIX_BOT_TOKEN }}
@@ -265,6 +266,7 @@ jobs:
           echo "TEST_ISOLATED=0" >> "$GITHUB_ENV"
 
       - name: "Phase 1 — Scan + persist in SQLite + immediate Matrix delivery per batch (live send enabled)"
+        id: scan
         if: steps.gate.outputs.proceed == 'true' && inputs.mode == 'live' && inputs.send_matrix == 'true'
         env:
           MATRIX_BOT_TOKEN: ${{ secrets.MATRIX_BOT_TOKEN }}
@@ -278,17 +280,24 @@ jobs:
           MATRIX_VERIFY_TIMELINE: "1"
         run: |
           set -uo pipefail
+          set +e
           t0=$(date +%s%3N)
           DB_PATH="$ACTIVE_DB" npm run once 2>&1 | tee "$RUNNER_TEMP/scan-live.log"
           rc=${PIPESTATUS[0]}
           t1=$(date +%s%3N)
           {
+            echo "ms=$((t1 - t0))"
+            echo "rc=$rc"
+          } >> "$GITHUB_OUTPUT"
+          {
             echo "SCAN_MS=$((t1 - t0))"
             echo "SCAN_RC=$rc"
           } >> "$GITHUB_ENV"
           echo "LIVE scan+early-delivery finished in $((t1 - t0)) ms (rc=$rc)"
+          exit "$rc"
 
       - name: "Phase 1 — Scan and persist to SQLite only (NO Matrix token, NO send, NO website ingest)"
+        id: scan_nosend
         if: steps.gate.outputs.proceed == 'true' && (inputs.mode == 'test' || inputs.send_matrix != 'true')
         env:
           MATRIX_BOT_TOKEN: ""
@@ -301,15 +310,21 @@ jobs:
           MODE: ${{ inputs.mode }}
         run: |
           set -uo pipefail
+          set +e
           t0=$(date +%s%3N)
           DB_PATH="$ACTIVE_DB" npm run once -- --no-send 2>&1 | tee "$RUNNER_TEMP/scan-nosend.log"
           rc=${PIPESTATUS[0]}
           t1=$(date +%s%3N)
           {
+            echo "ms=$((t1 - t0))"
+            echo "rc=$rc"
+          } >> "$GITHUB_OUTPUT"
+          {
             echo "SCAN_MS=$((t1 - t0))"
             echo "SCAN_RC=$rc"
           } >> "$GITHUB_ENV"
           echo "NO-SEND scan finished in $((t1 - t0)) ms (rc=$rc, mode=$MODE)"
+          exit "$rc"
 
       - name: Verify SQLite integrity after scan (quick_check, unique dedup, non-decreasing total/sent)
         id: integrity
@@ -335,21 +350,29 @@ jobs:
           '
 
       - name: Phase 1 — Persist scanned DB state to PRIVATE repo (merge-safe, data/radar.sqlite only)
+        id: push1
         if: inputs.mode == 'live' && steps.gate.outputs.proceed == 'true' && steps.integrity.outputs.ok == 'true' && always()
         env:
           DATA_BRANCH: ${{ inputs.data_branch }}
           CHECKPOINT_PUSH: "1"
         run: |
           set -uo pipefail
+          set +e
           t0=$(date +%s%3N)
           bash scripts/push-db-checkpoint.sh
           rc=$?
           t1=$(date +%s%3N)
+          {
+            echo "ms=$((t1 - t0))"
+            echo "rc=$rc"
+          } >> "$GITHUB_OUTPUT"
           echo "PUSH1_MS=$((t1 - t0))" >> "$GITHUB_ENV"
           echo "PUSH1_RC=$rc" >> "$GITHUB_ENV"
           echo "Phase 1 DB checkpoint push finished in $((t1 - t0)) ms (rc=$rc)"
+          exit "$rc"
 
       - name: Phase 2 — Final drain of saved pending ads to Matrix (live)
+        id: send
         if: inputs.mode == 'live' && steps.gate.outputs.proceed == 'true' && inputs.send_matrix == 'true' && steps.integrity.outputs.ok == 'true' && always()
         env:
           MATRIX_BOT_TOKEN: ${{ secrets.MATRIX_BOT_TOKEN }}
@@ -361,15 +384,21 @@ jobs:
           MATRIX_VERIFY_TIMELINE: "1"
         run: |
           set -uo pipefail
+          set +e
           t0=$(date +%s%3N)
           DB_PATH="$ACTIVE_DB" npm run send-pending 2>&1 | tee "$RUNNER_TEMP/send-live.log"
           rc=${PIPESTATUS[0]}
           t1=$(date +%s%3N)
           {
+            echo "ms=$((t1 - t0))"
+            echo "rc=$rc"
+          } >> "$GITHUB_OUTPUT"
+          {
             echo "SEND_MS=$((t1 - t0))"
             echo "SEND_RC=$rc"
           } >> "$GITHUB_ENV"
           echo "SEND_DURATION_MS=$((t1 - t0)) (rc=$rc)"
+          exit "$rc"
 
       - name: Verify pending retry path WITHOUT sending real Matrix messages (test / send_matrix=false)
         if: steps.gate.outputs.proceed == 'true' && (inputs.mode == 'test' || inputs.send_matrix != 'true') && steps.integrity.outputs.ok == 'true' && always()
@@ -398,16 +427,22 @@ jobs:
           echo "Confirmed zero real Matrix messages sent even with bot_state token present; sent count unchanged ($before)."
 
       - name: Phase 3 — Final merge-safe persistence of sent_at / event_id / bot_state tokens (live)
+        id: push3
         if: always() && inputs.mode == 'live' && steps.gate.outputs.proceed == 'true'
         env:
           DATA_BRANCH: ${{ inputs.data_branch }}
           CHECKPOINT_PUSH: "1"
         run: |
           set -uo pipefail
+          set +e
           t0=$(date +%s%3N)
           bash scripts/push-db-checkpoint.sh
           rc=$?
           t1=$(date +%s%3N)
+          {
+            echo "ms=$((t1 - t0))"
+            echo "rc=$rc"
+          } >> "$GITHUB_OUTPUT"
           {
             echo "PUSH3_MS=$((t1 - t0))"
             echo "PUSH3_RC=$rc"
@@ -415,8 +450,8 @@ jobs:
           echo "Phase 3 DB checkpoint push finished in $((t1 - t0)) ms (rc=$rc)"
           if [ "$rc" -ne 0 ]; then
             echo "::error::Phase 3 push to $DATA_BRANCH failed (rc=$rc). Refusing force-push; next run merges from remote safely."
-            exit 1
           fi
+          exit "$rc"
 
       - name: Final failure gate and metrics summary + secret cleanup
         if: always()
@@ -426,6 +461,18 @@ jobs:
           PROCEED: ${{ steps.gate.outputs.proceed }}
           SEND_MATRIX: ${{ inputs.send_matrix }}
           GATE_OUTPUT_OK: ${{ steps.integrity.outputs.ok }}
+          INTEGRITY_OUTCOME: ${{ steps.integrity.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          SCAN_LIVE_RC: ${{ steps.scan.outputs.rc }}
+          SCAN_NOSEND_RC: ${{ steps.scan_nosend.outputs.rc }}
+          SEND_LIVE_RC: ${{ steps.send.outputs.rc }}
+          SCAN_LIVE_MS: ${{ steps.scan.outputs.ms }}
+          SCAN_NOSEND_MS: ${{ steps.scan_nosend.outputs.ms }}
+          SEND_LIVE_MS: ${{ steps.send.outputs.ms }}
+          PUSH1_RC_OUT: ${{ steps.push1.outputs.rc }}
+          PUSH1_MS_OUT: ${{ steps.push1.outputs.ms }}
+          PUSH3_RC_OUT: ${{ steps.push3.outputs.rc }}
+          PUSH3_MS_OUT: ${{ steps.push3.outputs.ms }}
         run: |
           set -u
           now=$(date +%s%3N)
@@ -434,21 +481,31 @@ jobs:
           queue_delay_ms=${QUEUE_DELAY_MS:-0}
           npm_ci_ms=${NPM_CI_MS:-0}
           clone_ms=${CLONE_MS:-0}
-          scan_ms=${SCAN_MS:-0}
-          scan_rc=${SCAN_RC:-0}
-          send_ms=${SEND_MS:-${SEND_NONE_MS:-0}}
-          send_rc=${SEND_RC:-0}
-          push1_ms=${PUSH1_MS:-0}
-          push1_rc=${PUSH1_RC:-0}
-          push3_ms=${PUSH3_MS:-0}
-          push3_rc=${PUSH3_RC:-0}
+          if [ "$MODE" = "live" ] && [ "$SEND_MATRIX" = "true" ]; then
+            scan_ms=${SCAN_LIVE_MS:-0}
+            scan_rc=${SCAN_LIVE_RC:-1}
+            send_ms=${SEND_LIVE_MS:-0}
+            send_rc=${SEND_LIVE_RC:-1}
+          else
+            scan_ms=${SCAN_NOSEND_MS:-0}
+            scan_rc=${SCAN_NOSEND_RC:-1}
+            send_ms=${SEND_NONE_MS:-0}
+            send_rc=0
+          fi
+          push1_ms=${PUSH1_MS_OUT:-0}
+          push1_rc=${PUSH1_RC_OUT:-0}
+          push3_ms=${PUSH3_MS_OUT:-0}
+          push3_rc=${PUSH3_RC_OUT:-1}
           quick_check=${POST_QUICK_CHECK:-unknown}
           total=${POST_TOTAL:-${PRE_TOTAL:-0}}
           sent=${POST_SENT:-${PRE_SENT:-0}}
           pending=${POST_PENDING:-${PRE_PENDING:-0}}
           new_ads=$(grep -ho '"newAds": [0-9]*' "$RUNNER_TEMP/scan-live.log" "$RUNNER_TEMP/scan-nosend.log" 2>/dev/null | head -n1 | grep -o '[0-9]*' || true)
           new_ads=${new_ads:-0}
-          event_ids=$( { cat "$RUNNER_TEMP/scan-live.log" "$RUNNER_TEMP/send-live.log" 2>/dev/null || true; } | grep -o 'EVENT_IDS_JSON=.*' | tail -n 4 | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{let n=0;for(const l of s.split("\n")){const i=l.indexOf("EVENT_IDS_JSON=");if(i<0)continue;try{const a=JSON.parse(l.slice(i+16));if(Array.isArray(a))n+=a.length;}catch{}}console.log(n);})' || echo 0)
+          event_ids=$( { cat "$RUNNER_TEMP/scan-live.log" "$RUNNER_TEMP/send-live.log" 2>/dev/null || true; } | grep -o 'EVENT_IDS_JSON=.*' | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const ids=new Set();for(const l of s.split("\n")){const i=l.indexOf("EVENT_IDS_JSON=");if(i<0)continue;try{const a=JSON.parse(l.slice(i+"EVENT_IDS_JSON=".length));if(Array.isArray(a))for(const e of a){const v=e&&typeof e==="object"?e.eventId:e;if(typeof v==="string"&&v.length>1)ids.add(v);}}catch{}}console.log(ids.size);})' || echo 0)
+          web_imm=$(grep -ho 'website_immediate_pushed=[0-9]*' "$RUNNER_TEMP/scan-live.log" 2>/dev/null | tail -n1 | grep -o '[0-9]*$' || true)
+          web_rec=$(grep -ho 'website_reconciled_pushed=[0-9]*' "$RUNNER_TEMP/scan-live.log" 2>/dev/null | tail -n1 | grep -o '[0-9]*$' || true)
+          website_pushed=$(( ${web_imm:-0} + ${web_rec:-0} ))
 
           {
             echo "=== RUNNER METRICS (ms) ==="
@@ -459,7 +516,7 @@ jobs:
             echo "METRIC push1_ms=$push1_ms push3_ms=$push3_ms"
             echo "METRIC job_elapsed_ms=$job_ms"
             echo "METRIC quick_check=$quick_check total=$total sent=$sent pending=$pending uniq_total_match=true"
-            echo "METRIC new_ads=$new_ads event_ids=$event_ids"
+            echo "METRIC new_ads=$new_ads event_ids=$event_ids website_pushed=$website_pushed"
             echo "METRIC rc_scan=$scan_rc rc_send=$send_rc rc_push1=$push1_rc rc_push3=$push3_rc"
             echo "=========================="
             echo "### Car Radar Jordan — Runner Summary"
@@ -471,7 +528,7 @@ jobs:
             echo "| clone / npm ci (ms) | $clone_ms / $npm_ci_ms |"
             echo "| scan (ms) / send step (ms) | $scan_ms / $send_ms |"
             echo "| push1 / push3 (ms) | $push1_ms / $push3_ms |"
-            echo "| new ads / Matrix event_ids | $new_ads / $event_ids |"
+            echo "| new ads / Matrix event_ids / website pushed | $new_ads / $event_ids / $website_pushed |"
             echo "| SQLite quick_check / total / sent / pending | $quick_check / $total / $sent / $pending |"
             echo "| exit codes (scan/send/push1/push3) | $scan_rc / $send_rc / $push1_rc / $push3_rc |"
           } | tee -a "$GITHUB_STEP_SUMMARY"
@@ -482,11 +539,14 @@ jobs:
           rm -f "$RUNNER_TEMP"/cp-*/snap.sqlite "$RUNNER_TEMP"/cp-*/remote.sqlite 2>/dev/null || true
 
           fail=0
-          if [ "$MODE" = "test" ]; then
-            if [ "$scan_rc" -ne 0 ] || [ "${GATE_OUTPUT_OK:-true}" = "false" ] || [ "${TEST_ISOLATED:-0}" != "1" ]; then fail=1; fi
+          if [ "$MODE" = "verify" ]; then
+            if [ "${VERIFY_OUTCOME:-failure}" != "success" ]; then fail=1; fi
+          elif [ "$MODE" = "test" ]; then
+            if [ "$scan_rc" -ne 0 ] || [ "${GATE_OUTPUT_OK:-true}" = "false" ] || [ "${INTEGRITY_OUTCOME:-failure}" != "success" ] || [ "${TEST_ISOLATED:-0}" != "1" ]; then fail=1; fi
           elif [ "$MODE" = "live" ] && [ "${PROCEED:-false}" = "true" ]; then
-            if [ "$scan_rc" -ne 0 ] || [ "$push3_rc" -ne 0 ] || [ "${GATE_OUTPUT_OK:-true}" = "false" ]; then fail=1; fi
+            if [ "$scan_rc" -ne 0 ] || [ "$push3_rc" -ne 0 ] || [ "${GATE_OUTPUT_OK:-false}" != "true" ] || [ "${INTEGRITY_OUTCOME:-failure}" != "success" ]; then fail=1; fi
             if [ "$SEND_MATRIX" = "true" ] && [ "$send_rc" -ne 0 ]; then fail=1; fi
+            if [ "$SEND_MATRIX" = "true" ] && [ "${PUSH1_RC_OUT:-1}" != "0" ]; then fail=1; fi
           fi
           if [ "$fail" -ne 0 ]; then
             echo "::error::Workflow final gate FAILED (mode=$MODE scan_rc=$scan_rc send_rc=$send_rc push3_rc=$push3_rc integrity=${GATE_OUTPUT_OK:-unknown})"

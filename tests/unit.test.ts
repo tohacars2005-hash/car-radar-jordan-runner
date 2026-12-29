@@ -9,7 +9,7 @@ import http from 'node:http';
 import { TARGET_MODELS, type AppConfig } from '../src/config.js';
 import { RadarDatabase, type ListingRow } from '../src/db.js';
 import { classifyListing, formatMatrixMessage, isExcludedAd, normalizeText, toMatchedListing } from '../src/matching.js';
-import { inspectRoom, isValidRoomId, isValidRoomAlias, isValidUserId, sendTextMessage, verifyEventInRoom } from '../src/matrix.js';
+import { inspectRoom, isValidRoomId, isValidRoomAlias, isValidUserId, seedBotStateTokens, sendTextMessage, verifyEventInRoom } from '../src/matrix.js';
 import { runScan, sendPendingListings, uniqueByDedupKey } from '../src/scanner.js';
 import { ScanScheduler } from '../src/scheduler.js';
 import type { RawListing, TargetModel } from '../src/types.js';
@@ -1404,5 +1404,52 @@ test('push-db-checkpoint.sh end-to-end against local bare git remote pushes only
     vdb.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('seedBotStateTokens: single rotator, known-expiry access token preference, secret rotation re-seed, kill switch', () => {
+  const env = {
+    MATRIX_BOT_TOKEN: 'ENV_ACCESS_1',
+    MATRIX_REFRESH_TOKEN: 'ENV_REFRESH_1',
+    MATRIX_OIDC_CLIENT_ID: '01MB0DE8G1RPZW28TAY7D0KVV7'
+  };
+  const db = new RadarDatabase(':memory:');
+  try {
+    // 1) Empty bot_state seeds refresh token and env access token.
+    const r1 = seedBotStateTokens(db, env);
+    assert.equal(r1.botToken, 'ENV_ACCESS_1');
+    assert.equal(db.getState('matrix_refresh_token'), 'ENV_REFRESH_1');
+    assert.ok(db.getState('matrix_refresh_token_env_fp'));
+
+    // 2) MAS rotates refresh token in DB during run -> subsequent runs with SAME env secret keep DB token.
+    db.setState('matrix_refresh_token', 'ROTATED_BY_MAS_RT_2');
+    db.setState('matrix_access_token', 'ROTATED_ACCESS_AT_2');
+    db.setState('matrix_access_expires_at', String(Date.now() + 3600_000));
+    const r2 = seedBotStateTokens(db, env);
+    assert.equal(db.getState('matrix_refresh_token'), 'ROTATED_BY_MAS_RT_2', 'unchanged env secret must never clobber rotated DB refresh token');
+    assert.equal(r2.botToken, 'ROTATED_ACCESS_AT_2', 'known-unexpired DB access token beats env secret');
+    assert.equal(r2.refreshReSeeded, false);
+
+    // 3) Operator explicitly rotates GitHub MATRIX_REFRESH_TOKEN secret -> re-seeds bot_state once and uses fresh env pair.
+    const envNew = { ...env, MATRIX_BOT_TOKEN: 'ENV_ACCESS_NEW', MATRIX_REFRESH_TOKEN: 'ENV_REFRESH_NEW' };
+    const r3 = seedBotStateTokens(db, envNew);
+    assert.equal(r3.refreshReSeeded, true);
+    assert.equal(db.getState('matrix_refresh_token'), 'ENV_REFRESH_NEW');
+    assert.equal(r3.botToken, 'ENV_ACCESS_NEW');
+    // Next run with envNew again -> refreshReSeeded false, DB token still wins (and MAS rotations continue).
+    const r4 = seedBotStateTokens(db, envNew);
+    assert.equal(r4.refreshReSeeded, false);
+
+    // 4) Legacy DB access token with NO expires_at never masks fresh env MATRIX_BOT_TOKEN.
+    db.setState('matrix_access_token', 'LEGACY_NO_EXPIRY_TOKEN');
+    db.setState('matrix_access_expires_at', '');
+    const r5 = seedBotStateTokens(db, envNew);
+    assert.equal(r5.botToken, 'ENV_ACCESS_NEW');
+
+    // 5) Kill switch beats everything, returns empty botToken.
+    const r6 = seedBotStateTokens(db, { ...envNew, MATRIX_SEND_DISABLED: '1' });
+    assert.equal(r6.botToken, '');
+  } finally {
+    db.close();
   }
 });
