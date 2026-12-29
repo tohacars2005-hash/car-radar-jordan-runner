@@ -681,13 +681,9 @@ test('Dooz pagination stops on empty/no-new raw IDs, filters raw years only in p
 });
 
 test('real captured OpenSooq HTML fixture parses cleanly and passes validity checks', () => {
-  const candidates = [
-    join(process.cwd(), 'repair-backup', 'opensooq-live.html'),
-    'C:\\Users\\kayan\\OneDrive\\Desktop\\ممنوع الحذف\\car-radar-jordan\\repair-backup\\opensooq-live.html'
-  ];
-  const found = candidates.find(p => existsSync(p));
-  assert.ok(found, 'opensooq-live.html fixture must exist');
-  const html = readFileSync(found!, 'utf8');
+  const found = join(process.cwd(), 'tests', 'fixtures', 'opensooq-live.html');
+  assert.ok(existsSync(found), 'tests/fixtures/opensooq-live.html committed fixture must exist');
+  const html = readFileSync(found, 'utf8');
   assert.equal(osIsValidHtml(html), true);
   const rawIds = osExtractRawIds(html);
   assert.ok(rawIds.length >= 20);

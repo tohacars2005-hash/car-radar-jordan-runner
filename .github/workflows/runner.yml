@@ -113,6 +113,7 @@ jobs:
           echo "npm ci took $((t1 - t0)) ms"
 
       - name: Typecheck and unit tests (synthetic fixtures only; test mode only)
+        id: tests
         if: inputs.mode == 'test'
         run: |
           set -euo pipefail
@@ -148,8 +149,11 @@ jobs:
                   }
                 } catch {}
               }
-              const ok = (tokenOk && inRoom) || hasRefresh;
-              console.log(JSON.stringify({ verifyWhoamiHttp: r1Status, userId, botInRoom: inRoom, refreshTokenConfigured: hasRefresh, accessTokenUsable: tokenOk, messagesSent: 0, dbTouched: false, tokenRefreshed: false }));
+              const expectedUser = process.env.MATRIX_RECIPIENT || "@naser.toha:matrix.org";
+              const userMatch = userId === expectedUser;
+              const ok = tokenOk && inRoom && userMatch && hasRefresh;
+              console.log(JSON.stringify({ verifyWhoamiHttp: r1Status, userId, expectedUserMatch: userMatch, botInRoom: inRoom, refreshTokenConfigured: hasRefresh, accessTokenUsable: tokenOk, messagesSent: 0, dbTouched: false, tokenRefreshed: false }));
+              if (!tokenOk || !inRoom || !userMatch || !hasRefresh) console.error("Verify failed: requires valid MATRIX_BOT_TOKEN whoami=200 in target room as expected user AND non-empty MATRIX_REFRESH_TOKEN (no silent pass on refresh secret alone).");
               if (!ok) process.exit(1);
             })();
           '
@@ -401,6 +405,7 @@ jobs:
           exit "$rc"
 
       - name: Verify pending retry path WITHOUT sending real Matrix messages (test / send_matrix=false)
+        id: send_none
         if: steps.gate.outputs.proceed == 'true' && (inputs.mode == 'test' || inputs.send_matrix != 'true') && steps.integrity.outputs.ok == 'true' && always()
         env:
           MATRIX_BOT_TOKEN: ""
@@ -411,20 +416,32 @@ jobs:
           WEBSITE_INGEST_URL: ""
           WEBSITE_INGEST_SECRET: ""
         run: |
-          set -euo pipefail
-          before=$(DB_PATH="$ACTIVE_DB" node -e 'const{DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.env.DB_PATH,{readOnly:true});console.log(d.prepare("SELECT COUNT(*) c FROM listings WHERE sent_at IS NOT NULL").get().c);d.close();')
+          set -uo pipefail
+          set +e
+          rc=0
+          before=$(DB_PATH="$ACTIVE_DB" node -e 'const{DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.env.DB_PATH,{readOnly:true});console.log(d.prepare("SELECT COUNT(*) c FROM listings WHERE sent_at IS NOT NULL").get().c);d.close();') || rc=1
           t0=$(date +%s%3N)
           DB_PATH="$ACTIVE_DB" npm run send-pending 2>&1 | tee "$RUNNER_TEMP/send-none.log"
+          cmd_rc=${PIPESTATUS[0]}
+          if [ "$cmd_rc" -ne 0 ]; then rc=1; fi
           t1=$(date +%s%3N)
-          after=$(DB_PATH="$ACTIVE_DB" node -e 'const{DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.env.DB_PATH,{readOnly:true});console.log(d.prepare("SELECT COUNT(*) c FROM listings WHERE sent_at IS NOT NULL").get().c);d.close();')
-          grep -q '"attempted": 0' "$RUNNER_TEMP/send-none.log"
-          grep -q '"sent": 0' "$RUNNER_TEMP/send-none.log"
+          after=$(DB_PATH="$ACTIVE_DB" node -e 'const{DatabaseSync}=require("node:sqlite");const d=new DatabaseSync(process.env.DB_PATH,{readOnly:true});console.log(d.prepare("SELECT COUNT(*) c FROM listings WHERE sent_at IS NOT NULL").get().c);d.close();') || rc=1
+          grep -Eq 'METRIC send_pending_ms=[0-9]+ attempted=0 sent=0 ' "$RUNNER_TEMP/send-none.log" || { echo "::error::send-pending did not report attempted=0 sent=0 on METRIC line"; rc=1; }
+          grep -Eq '"attempted": 0[,}]?' "$RUNNER_TEMP/send-none.log" || { echo "::error::send-pending JSON did not report attempted:0"; rc=1; }
           if [ "$before" != "$after" ]; then
             echo "::error::Sent count changed during no-send test ($before -> $after)."
-            exit 1
+            rc=1
           fi
-          echo "SEND_NONE_MS=$((t1 - t0))" >> "$GITHUB_ENV"
-          echo "Confirmed zero real Matrix messages sent even with bot_state token present; sent count unchanged ($before)."
+          {
+            echo "ms=$((t1 - t0))"
+            echo "rc=$rc"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "SEND_NONE_MS=$((t1 - t0))"
+            echo "SEND_NONE_RC=$rc"
+          } >> "$GITHUB_ENV"
+          echo "No-send verification finished in $((t1 - t0)) ms (rc=$rc); sent count unchanged ($before -> $after)."
+          exit "$rc"
 
       - name: Phase 3 — Final merge-safe persistence of sent_at / event_id / bot_state tokens (live)
         id: push3
@@ -463,6 +480,10 @@ jobs:
           GATE_OUTPUT_OK: ${{ steps.integrity.outputs.ok }}
           INTEGRITY_OUTCOME: ${{ steps.integrity.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          PUSH1_OUTCOME: ${{ steps.push1.outcome }}
+          PUSH3_OUTCOME: ${{ steps.push3.outcome }}
+          SEND_NONE_RC_OUT: ${{ steps.send_none.outputs.rc }}
           SCAN_LIVE_RC: ${{ steps.scan.outputs.rc }}
           SCAN_NOSEND_RC: ${{ steps.scan_nosend.outputs.rc }}
           SEND_LIVE_RC: ${{ steps.send.outputs.rc }}
@@ -490,7 +511,7 @@ jobs:
             scan_ms=${SCAN_NOSEND_MS:-0}
             scan_rc=${SCAN_NOSEND_RC:-1}
             send_ms=${SEND_NONE_MS:-0}
-            send_rc=0
+            send_rc=${SEND_NONE_RC_OUT:-1}
           fi
           push1_ms=${PUSH1_MS_OUT:-0}
           push1_rc=${PUSH1_RC_OUT:-0}
@@ -542,9 +563,13 @@ jobs:
           if [ "$MODE" = "verify" ]; then
             if [ "${VERIFY_OUTCOME:-failure}" != "success" ]; then fail=1; fi
           elif [ "$MODE" = "test" ]; then
-            if [ "$scan_rc" -ne 0 ] || [ "${GATE_OUTPUT_OK:-true}" = "false" ] || [ "${INTEGRITY_OUTCOME:-failure}" != "success" ] || [ "${TEST_ISOLATED:-0}" != "1" ]; then fail=1; fi
+            if [ "${TESTS_OUTCOME:-failure}" != "success" ] || [ "$scan_rc" -ne 0 ] || [ "$send_rc" -ne 0 ] || [ "${GATE_OUTPUT_OK:-false}" != "true" ] || [ "${INTEGRITY_OUTCOME:-failure}" != "success" ] || [ "${TEST_ISOLATED:-0}" != "1" ] || [ "$quick_check" != "ok" ]; then fail=1; fi
+            if [ "${PUSH1_OUTCOME:-skipped}" != "skipped" ] || [ "${PUSH3_OUTCOME:-skipped}" != "skipped" ]; then
+              echo "::error::test mode must NEVER push to the private DB repo (push1=$PUSH1_OUTCOME push3=$PUSH3_OUTCOME)"
+              fail=1
+            fi
           elif [ "$MODE" = "live" ] && [ "${PROCEED:-false}" = "true" ]; then
-            if [ "$scan_rc" -ne 0 ] || [ "$push3_rc" -ne 0 ] || [ "${GATE_OUTPUT_OK:-false}" != "true" ] || [ "${INTEGRITY_OUTCOME:-failure}" != "success" ]; then fail=1; fi
+            if [ "$scan_rc" -ne 0 ] || [ "$push3_rc" -ne 0 ] || [ "${GATE_OUTPUT_OK:-false}" != "true" ] || [ "${INTEGRITY_OUTCOME:-failure}" != "success" ] || [ "$quick_check" != "ok" ]; then fail=1; fi
             if [ "$SEND_MATRIX" = "true" ] && [ "$send_rc" -ne 0 ]; then fail=1; fi
             if [ "$SEND_MATRIX" = "true" ] && [ "${PUSH1_RC_OUT:-1}" != "0" ]; then fail=1; fi
           fi
