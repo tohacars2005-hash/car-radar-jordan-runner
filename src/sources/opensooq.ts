@@ -167,7 +167,7 @@ async function fetchOneQuery(
   let blocked = false;
 
   for (let page = 1; page <= maxPages; page++) {
-    if (page > 1) await sleep(700);
+    if (page > 1) await sleep(350);
     const url = `${BASE}?query=${encodeURIComponent(query)}${page > 1 ? `&page=${page}` : ''}`;
     let html: string;
     try {
@@ -228,7 +228,7 @@ export async function fetchOpenSooqModel(
   const uniqueQueries = [...new Set(queries)];
 
   for (let i = 0; i < uniqueQueries.length; i++) {
-    if (i > 0) await sleep(500);
+    if (i > 0) await sleep(250);
     const r = await fetchOneQuery(uniqueQueries[i]!, maxPages, timeoutMs, seen, listings, errors);
     pagesFetched += r.pagesFetched;
     if (r.statusCode) statusCode = r.statusCode;

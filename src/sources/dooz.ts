@@ -151,7 +151,7 @@ export async function fetchDoozModel(
   let httpPagesOk = 0;
 
   for (let page = 1; page <= maxPages; page++) {
-    if (page > 1) await sleep(250);
+    if (page > 1) await sleep(120);
     const body = {
       PageNO: page,
       ScreenName: 'Buy',

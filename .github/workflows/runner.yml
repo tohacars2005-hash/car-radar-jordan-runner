@@ -1,4 +1,4 @@
-name: CAR RADAR JORDAN Runner
+﻿name: CAR RADAR JORDAN Runner
 
 # Public repo: CODE ONLY.
 # Private DB (data/radar.sqlite) stays in tohacars2005-hash/car-radar-jordan-bot and is
@@ -44,7 +44,7 @@ env:
   PRIVATE_DB_REPO_SSH: git@github.com:tohacars2005-hash/car-radar-jordan-bot.git
   MATRIX_ROOM_ID: "!nja5b3x_ppQLWC9wYCi7lgvUFx6_EB80WsuvDnNr6Tc"
   MATRIX_RECIPIENT: "@naser.toha:matrix.org"
-  MATRIX_SEND_INTERVAL_MS: "4000"
+  MATRIX_SEND_INTERVAL_MS: "2000"
   OPENSOOQ_MAX_PAGES: "5"
   DOOZ_MAX_PAGES: "4"
   SEND_BASELINE: "false"
